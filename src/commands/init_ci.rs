@@ -1237,6 +1237,17 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
         }
     }
 
+    let workflow_snapshots = if provider == CiProvider::Actions && platform != Platform::Gitlab {
+        workflow_snapshots_for_platform(workspace_root, platform)?
+    } else {
+        Vec::new()
+    };
+    let inferred_primary_runner = workflow_snapshots
+        .iter()
+        .filter(|snapshot| workflow_name(&snapshot.relative_path) != Some("pages"))
+        .find_map(literal_runner_from_workflow)
+        .filter(|labels| labels.len() == 1)
+        .and_then(|mut labels| labels.pop());
     let runner = match platform {
         Platform::Github if !system_runners.is_empty() => system_runners
             .values()
@@ -1247,11 +1258,13 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
             .runner
             .as_deref()
             .or(cfg.ci.runner.as_deref())
+            .or(inferred_primary_runner.as_deref())
             .unwrap_or("ubuntu-latest"),
         Platform::Forgejo => command
             .runner
             .as_deref()
             .or(cfg.ci.runner.as_deref())
+            .or(inferred_primary_runner.as_deref())
             .context("Nix-only Forgejo CI requires --runner")?,
         Platform::Gitlab => command
             .runner
@@ -1260,11 +1273,6 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
             .unwrap_or("shared"),
     };
     let runner = runner.to_owned();
-    let workflow_snapshots = if provider == CiProvider::Actions && platform != Platform::Gitlab {
-        workflow_snapshots_for_platform(workspace_root, platform)?
-    } else {
-        Vec::new()
-    };
     let inferred_pages = if command.primary_only
         || provider != CiProvider::Actions
         || platform == Platform::Gitlab
@@ -1395,7 +1403,10 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
     let mut remediation = regeneration_base(command, CiBackend::from_parts(provider, platform)?);
     remediation.push_str(" --runtime nix");
     if system_runners.is_empty()
-        && (command.runner.is_some() || (platform == Platform::Forgejo && cfg.ci.runner.is_none()))
+        && (command.runner.is_some()
+            || (platform == Platform::Forgejo
+                && cfg.ci.runner.is_none()
+                && inferred_primary_runner.is_none()))
     {
         write!(remediation, " --runner {}", shell_word(&runner)).expect("write");
     }
@@ -2242,26 +2253,22 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
                 continue;
             }
             let cfg = ProjectConfig::load(workspace_root).unwrap_or_default();
-            let runner = if cfg.ci.nix_system_runners.is_empty() && cfg.ci.runner.is_none() {
-                let primary = snapshots
-                    .iter()
-                    .filter(|snapshot| workflow_name(&snapshot.relative_path) != Some("pages"))
-                    .find_map(literal_runner_from_workflow)
-                    .filter(|labels| labels.len() == 1)
-                    .and_then(|mut labels| labels.pop());
-                match platform {
-                    Platform::Github => primary.filter(|label| label != "ubuntu-latest"),
-                    Platform::Forgejo => primary,
-                    Platform::Gitlab => None,
-                }
-            } else {
-                None
-            };
             let mut command = format!(
                 "simit init ci --platform {} --runtime nix",
                 platform.as_str()
             );
-            if let Some(runner) = runner {
+            if platform == Platform::Forgejo
+                && cfg.ci.nix_system_runners.is_empty()
+                && cfg.ci.runner.is_none()
+                && !snapshots
+                    .iter()
+                    .any(|snapshot| workflow_name(&snapshot.relative_path) != Some("pages"))
+                && let Some(runner) = snapshots
+                    .iter()
+                    .find_map(literal_runner_from_workflow)
+                    .filter(|labels| labels.len() == 1)
+                    .and_then(|mut labels| labels.pop())
+            {
                 write!(command, " --runner {}", shell_word(&runner)).expect("write");
             }
             return Ok(Some(command));
@@ -3182,14 +3189,7 @@ fn resolve_codeberg_pages(
 }
 
 fn literal_runner_from_workflow(snapshot: &WorkflowSnapshot) -> Option<Vec<String>> {
-    snapshot.content.lines().find_map(|line| {
-        let runner = line.trim().strip_prefix("runs-on: ")?;
-        if runner.contains("${{") {
-            return None;
-        }
-        let labels = registry::parse_runs_on_line(runner);
-        (!labels.is_empty()).then_some(labels)
-    })
+    registry::literal_runner_labels(&snapshot.content)
 }
 
 fn pages_runner_from_snapshots(

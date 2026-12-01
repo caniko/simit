@@ -4533,6 +4533,83 @@ fn nix_only_github_full_plan_retains_inferred_pages_workflow() {
         simit::registry::audit_ci(temp.path()).unwrap().status,
         simit::registry::FeatureStatus::Managed
     );
+
+    // A non-default scalar primary CI runner (`ubuntu-24.04`) with no `[ci].runner`
+    // and distinct multi-label Pages runner must also audit clean, emit a repair
+    // command without `--runner`, and preserve both runners when repaired.
+    let regen_primary = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "github",
+            "--runner",
+            "ubuntu-24.04",
+            "--primary-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        regen_primary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&regen_primary.stderr)
+    );
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+    fs::write(&ci_path, format!("{}\n# drift\n", read(&ci_path))).unwrap();
+    let audit_non_default = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["projects", "audit", "--json", "."])
+        .output()
+        .unwrap();
+    let audit_non_default_stdout = String::from_utf8_lossy(&audit_non_default.stdout);
+    assert!(
+        audit_non_default_stdout.contains("simit init ci --platform github --runtime nix")
+            && !audit_non_default_stdout.contains("--runner"),
+        "projects audit remediation must preserve both runners: {audit_non_default_stdout}"
+    );
+    let repair_non_default = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .unwrap();
+    assert!(
+        repair_non_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair_non_default.stderr)
+    );
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+    assert!(read(&ci_path).contains("runs-on: ubuntu-24.04"));
+    assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+
+    // Replacing Pages `runs-on` with an expression must report drift consistently
+    // in both `audit_ci` and `init ci --check`.
+    fs::write(
+        &pages_path,
+        read(&pages_path).replace(
+            r#"runs-on: ["self-hosted", "linux"]"#,
+            "runs-on: ${{ vars.PAGES_RUNNER }}",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Drift
+    );
+    let check_expr = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--check"])
+        .output()
+        .unwrap();
+    assert!(!check_expr.status.success());
 }
 
 #[test]

@@ -1257,6 +1257,17 @@ fn infer_expected_primary_ci_files(
         if platform == Platform::Gitlab {
             return gitlab_flake_files(&config);
         }
+        let inferred_runner =
+            if config.ci.runner.is_none() && config.ci.nix_system_runners.is_empty() {
+                marked
+                    .iter()
+                    .filter(|workflow| workflow_name(&workflow.relative_path) != Some("pages"))
+                    .find_map(|workflow| literal_runner_labels(&workflow.content))
+                    .filter(|labels| labels.len() == 1)
+                    .and_then(|mut labels| labels.pop())
+            } else {
+                None
+            };
         let runner = config
             .ci
             .runner
@@ -1269,17 +1280,7 @@ fn infer_expected_primary_ci_files(
                     .next()
                     .map(String::as_str)
             })
-            .or_else(|| {
-                marked
-                    .iter()
-                    .filter(|workflow| workflow_name(&workflow.relative_path) != Some("pages"))
-                    .find_map(|workflow| {
-                        workflow.content.lines().find_map(|line| {
-                            let runner = line.trim().strip_prefix("runs-on: ")?;
-                            (!runner.contains("${{")).then_some(runner)
-                        })
-                    })
-            })
+            .or(inferred_runner.as_deref())
             .unwrap_or("ubuntu-latest");
         let runner = ResolvedRunner::literal(runner)?;
         let generated = ci::nix_flake_ci_file_with_events(
@@ -2309,6 +2310,17 @@ pub(crate) fn coordinate_from_remote(url: &str) -> Option<String> {
     .then(|| format!("{host}/{path}"))
 }
 
+pub(crate) fn literal_runner_labels(content: &str) -> Option<Vec<String>> {
+    content.lines().find_map(|line| {
+        let runner = line.trim().strip_prefix("runs-on: ")?;
+        if runner.contains("${{") {
+            return None;
+        }
+        let labels = parse_runs_on_line(runner);
+        (!labels.is_empty()).then_some(labels)
+    })
+}
+
 fn audit_pages_runner(
     platform: Platform,
     config: &ProjectConfig,
@@ -2320,8 +2332,12 @@ fn audit_pages_runner(
     {
         return ResolvedRunner::literal(label);
     }
-    if let Ok(runner) = infer_primary_runner(marked, "pages") {
-        return Ok(runner);
+    if let Some(labels) = marked
+        .iter()
+        .find(|workflow| workflow_name(&workflow.relative_path) == Some("pages"))
+        .and_then(|workflow| literal_runner_labels(&workflow.content))
+    {
+        return ResolvedRunner::from_labels(labels);
     }
     Ok(fallback.clone())
 }
