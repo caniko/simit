@@ -4317,34 +4317,40 @@ fn github_nix_can_generate_github_pages_workflow() {
     );
 
     // Full CI regeneration without `[ci.pages]` must retain the managed GitHub
-    // Pages workflow rather than classifying it as obsolete.
-    let full_plan = simit_with_user_config(temp.path())
-        .current_dir(temp.path())
-        .args(["init", "ci", "--platform", "github", "--plan-json"])
-        .output()
-        .unwrap();
-    assert!(
-        full_plan.status.success(),
-        "{}",
-        String::from_utf8_lossy(&full_plan.stderr)
-    );
-    let plan: serde_json::Value = serde_json::from_slice(&full_plan.stdout).unwrap();
-    let files = plan["files"].as_array().unwrap();
-    assert!(
-        files
+    // Pages workflow and preserve its runner rather than moving it to the primary CI runner.
+    let assert_full_plan_pages = |expected_runs_on: &str| {
+        let full_plan = simit_with_user_config(temp.path())
+            .current_dir(temp.path())
+            .args(["init", "ci", "--platform", "github", "--plan-json"])
+            .output()
+            .unwrap();
+        assert!(
+            full_plan.status.success(),
+            "{}",
+            String::from_utf8_lossy(&full_plan.stderr)
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&full_plan.stdout).unwrap();
+        let files = plan["files"].as_array().unwrap();
+        let pages_entry = files
             .iter()
-            .any(|file| file["relative_path"] == ".github/workflows/pages.yaml"),
-        "expected pages.yaml in full CI plan: {plan}"
-    );
-    let obsolete = plan["obsolete"].as_array().unwrap();
-    assert!(
-        !obsolete
-            .iter()
-            .any(|path| path == ".github/workflows/pages.yaml"),
-        "pages.yaml must not be classified as obsolete: {plan}"
-    );
+            .find(|file| file["relative_path"] == ".github/workflows/pages.yaml")
+            .unwrap_or_else(|| panic!("expected pages.yaml in full CI plan: {plan}"));
+        let pages_yaml: serde_yaml::Value =
+            serde_yaml::from_str(pages_entry["content"].as_str().unwrap()).unwrap();
+        let expected: serde_yaml::Value = serde_yaml::from_str(expected_runs_on).unwrap();
+        assert_eq!(pages_yaml["jobs"]["build"]["runs-on"], expected);
+        assert_eq!(pages_yaml["jobs"]["deploy"]["runs-on"], expected);
+        let obsolete = plan["obsolete"].as_array().unwrap();
+        assert!(
+            !obsolete
+                .iter()
+                .any(|path| path == ".github/workflows/pages.yaml"),
+            "pages.yaml must not be classified as obsolete: {plan}"
+        );
+    };
+    assert_full_plan_pages("ubuntu-latest");
 
-    // `--pages-only` must preserve multi-label runners such as `["self-hosted", "linux"]`.
+    // `--pages-only` and full regeneration must preserve multi-label runners such as `["self-hosted", "linux"]`.
     let pages_path = temp.path().join(".github/workflows/pages.yaml");
     fs::write(
         &pages_path,
@@ -4366,6 +4372,87 @@ fn github_nix_can_generate_github_pages_workflow() {
     );
     assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
     check();
+    assert_full_plan_pages(r#"["self-hosted", "linux"]"#);
+}
+
+#[test]
+fn nix_only_github_full_plan_retains_inferred_pages_workflow() {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/caniko/plinth",
+        ],
+    ] {
+        let output = Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let status = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--pages-only",
+            "--platform",
+            "github",
+            "--with-codeberg-pages",
+            "--pages-repo",
+            "caniko/plinth",
+            "--pages-site-output",
+            ".#public-site",
+            "--pages-source-branch",
+            "docs",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+
+    let pages_path = temp.path().join(".github/workflows/pages.yaml");
+    fs::write(
+        &pages_path,
+        read(&pages_path).replace(
+            "runs-on: ubuntu-latest",
+            r#"runs-on: ["self-hosted", "linux"]"#,
+        ),
+    )
+    .unwrap();
+
+    let full_plan = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--plan-json"])
+        .output()
+        .unwrap();
+    assert!(
+        full_plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full_plan.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&full_plan.stdout).unwrap();
+    let files = plan["files"].as_array().unwrap();
+    let pages_entry = files
+        .iter()
+        .find(|file| file["relative_path"] == ".github/workflows/pages.yaml")
+        .unwrap_or_else(|| panic!("expected pages.yaml in Nix-only full CI plan: {plan}"));
+    let pages_content = pages_entry["content"].as_str().unwrap();
+    assert!(pages_content.contains("nix build .#public-site --out-link result-pages-site"));
+    assert!(pages_content.contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    let obsolete = plan["obsolete"].as_array().unwrap();
+    assert!(
+        !obsolete
+            .iter()
+            .any(|path| path == ".github/workflows/pages.yaml"),
+        "pages.yaml must not be classified as obsolete in Nix-only plan: {plan}"
+    );
 }
 
 #[test]
