@@ -1238,7 +1238,7 @@ fn infer_expected_primary_ci_files(
             )?);
         }
         if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
-            let pages_runner = audit_pages_runner(platform, &config, marked, &runner)?;
+            let pages_runner = audit_pages_runner(marked, &runner)?;
             files.push(ci::pages_file_with_nix_setup(
                 platform,
                 &pages_runner,
@@ -1319,7 +1319,7 @@ fn infer_expected_primary_ci_files(
             &runner,
         )?);
         if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
-            let pages_runner = audit_pages_runner(platform, &config, marked, &runner)?;
+            let pages_runner = audit_pages_runner(marked, &runner)?;
             files.push(ci::pages_file_with_nix_setup(
                 platform,
                 &pages_runner,
@@ -1540,7 +1540,7 @@ fn infer_expected_primary_ci_files(
         )?);
     }
     if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
-        let pages_runner = audit_pages_runner(platform, &config, marked, &runners.ci)?;
+        let pages_runner = audit_pages_runner(marked, &runners.ci)?;
         files.push(ci::pages_file_with_nix_setup(
             platform,
             &pages_runner,
@@ -2322,16 +2322,9 @@ pub(crate) fn literal_runner_labels(content: &str) -> Option<Vec<String>> {
 }
 
 fn audit_pages_runner(
-    platform: Platform,
-    config: &ProjectConfig,
     marked: &[WorkflowFile],
     fallback: &ResolvedRunner,
 ) -> Result<ResolvedRunner> {
-    if platform == Platform::Forgejo
-        && let Some(label) = config.ci.runner.as_deref()
-    {
-        return ResolvedRunner::literal(label);
-    }
     if let Some(labels) = marked
         .iter()
         .find(|workflow| workflow_name(&workflow.relative_path) == Some("pages"))

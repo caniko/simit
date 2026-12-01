@@ -563,9 +563,7 @@ pub fn run(command: InitCiCommand) -> Result<()> {
     };
     if let Some(pages) = &pages {
         let pages_runner = pages_runner_from_snapshots(
-            platform,
             command.runner.as_deref(),
-            cfg.ci.runner.as_deref(),
             &workflow_snapshots,
             &runners.ci,
         )?;
@@ -914,12 +912,16 @@ fn run_pages_only(command: &InitCiCommand) -> Result<()> {
                 None => ResolvedRunner::literal("ubuntu-latest")?,
             },
         },
-        Platform::Forgejo => match command.runner.as_deref().or(cfg.ci.runner.as_deref()) {
+        Platform::Forgejo => match command.runner.as_deref() {
             Some(label) => ResolvedRunner::literal(label)?,
-            None => ResolvedRunner::from_labels(
-                inferred_runner
-                    .context("Forgejo Pages generation requires --runner or [ci].runner")?,
-            )?,
+            None => match pages_workflow
+                .and_then(literal_runner_from_workflow)
+                .or_else(|| cfg.ci.runner.as_deref().map(|label| vec![label.to_owned()]))
+                .or(inferred_runner)
+            {
+                Some(labels) => ResolvedRunner::from_labels(labels)?,
+                None => bail!("Forgejo Pages generation requires --runner or [ci].runner"),
+            },
         },
         Platform::Gitlab => unreachable!(),
     };
@@ -1385,9 +1387,7 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
         if let Some(pages) = &pages {
             let fallback_runner = ResolvedRunner::literal(&runner)?;
             let pages_runner = pages_runner_from_snapshots(
-                platform,
                 command.runner.as_deref(),
-                cfg.ci.runner.as_deref(),
                 &workflow_snapshots,
                 &fallback_runner,
             )?;
@@ -1677,9 +1677,7 @@ fn run_python(command: &InitCiCommand) -> Result<()> {
     };
     if let Some(pages) = &pages {
         let pages_runner = pages_runner_from_snapshots(
-            platform,
             command.runner.as_deref(),
-            cfg.ci.runner.as_deref(),
             &workflow_snapshots,
             &runners.ci,
         )?;
@@ -3193,13 +3191,11 @@ fn literal_runner_from_workflow(snapshot: &WorkflowSnapshot) -> Option<Vec<Strin
 }
 
 fn pages_runner_from_snapshots(
-    platform: Platform,
     explicit_runner: Option<&str>,
-    configured_runner: Option<&str>,
     snapshots: &[WorkflowSnapshot],
     fallback: &ResolvedRunner,
 ) -> Result<ResolvedRunner> {
-    if explicit_runner.is_some() || (platform == Platform::Forgejo && configured_runner.is_some()) {
+    if explicit_runner.is_some() {
         return Ok(fallback.clone());
     }
     if let Some(labels) = snapshots

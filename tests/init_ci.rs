@@ -4613,6 +4613,121 @@ fn nix_only_github_full_plan_retains_inferred_pages_workflow() {
 }
 
 #[test]
+fn nix_only_forgejo_repair_preserves_distinct_pages_runner_with_persisted_config() {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+
+    // Generate Forgejo Nix-only CI on `atlas` and Pages on `pages-runner`,
+    // then drop `simit.toml` to simulate an existing unconfigured checkout.
+    let init_primary = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "forgejo",
+            "--runner",
+            "atlas",
+            "--primary-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_primary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_primary.stderr)
+    );
+    let init_pages = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--pages-only",
+            "--platform",
+            "forgejo",
+            "--runner",
+            "pages-runner",
+            "--with-codeberg-pages",
+            "--pages-repo",
+            "caniko/plinth",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_pages.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_pages.stderr)
+    );
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+
+    let ci_path = temp.path().join(".forgejo/workflows/ci.yaml");
+    let pages_path = temp.path().join(".forgejo/workflows/pages.yaml");
+    assert!(read(&ci_path).contains("runs-on: atlas"));
+    assert!(read(&pages_path).contains("runs-on: pages-runner"));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+
+    // Introduce drift, run the first repair (which persists `simit.toml`), and
+    // verify audit, `--check`, and a second repair all stay clean and keep both runners.
+    fs::write(&ci_path, format!("{}\n# drift\n", read(&ci_path))).unwrap();
+    let repair1 = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "forgejo", "--runtime", "nix"])
+        .output()
+        .unwrap();
+    assert!(
+        repair1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair1.stderr)
+    );
+    assert!(temp.path().join("simit.toml").is_file());
+    assert!(read(&ci_path).contains("runs-on: atlas"));
+    assert!(read(&pages_path).contains("runs-on: pages-runner"));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+
+    let check_after = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "forgejo",
+            "--runtime",
+            "nix",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check_after.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check_after.stderr)
+    );
+
+    let repair2 = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "forgejo", "--runtime", "nix"])
+        .output()
+        .unwrap();
+    assert!(
+        repair2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair2.stderr)
+    );
+    assert!(read(&ci_path).contains("runs-on: atlas"));
+    assert!(read(&pages_path).contains("runs-on: pages-runner"));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+}
+
+#[test]
 fn pages_only_preserves_primary_crow_ci() {
     let temp = init_package(true);
     fs::write(
