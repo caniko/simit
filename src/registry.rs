@@ -2359,18 +2359,22 @@ fn parse_runs_on_labels(content: &str, occurrence: usize) -> Result<Vec<String>>
         .filter_map(|line| line.trim_start().strip_prefix("runs-on: "))
         .nth(occurrence)
         .context("runs-on not found")?;
+    Ok(parse_runs_on_line(line))
+}
+
+pub(crate) fn parse_runs_on_line(line: &str) -> Vec<String> {
     let line = line.trim();
     if let Some(values) = line
         .strip_prefix('[')
         .and_then(|line| line.strip_suffix(']'))
     {
-        Ok(values
+        values
             .split(',')
             .map(|value| value.trim().trim_matches('"').to_owned())
             .filter(|value| !value.is_empty())
-            .collect())
+            .collect()
     } else {
-        Ok(vec![line.trim_matches('"').to_owned()])
+        vec![line.trim_matches('"').to_owned()]
     }
 }
 

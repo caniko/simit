@@ -4315,6 +4315,57 @@ fn github_nix_can_generate_github_pages_workflow() {
         "{}",
         String::from_utf8_lossy(&override_check.stderr)
     );
+
+    // Full CI regeneration without `[ci.pages]` must retain the managed GitHub
+    // Pages workflow rather than classifying it as obsolete.
+    let full_plan = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--plan-json"])
+        .output()
+        .unwrap();
+    assert!(
+        full_plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full_plan.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&full_plan.stdout).unwrap();
+    let files = plan["files"].as_array().unwrap();
+    assert!(
+        files
+            .iter()
+            .any(|file| file["relative_path"] == ".github/workflows/pages.yaml"),
+        "expected pages.yaml in full CI plan: {plan}"
+    );
+    let obsolete = plan["obsolete"].as_array().unwrap();
+    assert!(
+        !obsolete
+            .iter()
+            .any(|path| path == ".github/workflows/pages.yaml"),
+        "pages.yaml must not be classified as obsolete: {plan}"
+    );
+
+    // `--pages-only` must preserve multi-label runners such as `["self-hosted", "linux"]`.
+    let pages_path = temp.path().join(".github/workflows/pages.yaml");
+    fs::write(
+        &pages_path,
+        read(&pages_path).replace(
+            "runs-on: ubuntu-latest",
+            r#"runs-on: ["self-hosted", "linux"]"#,
+        ),
+    )
+    .unwrap();
+    let regen_multi_label = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--pages-only", "--platform", "github"])
+        .output()
+        .unwrap();
+    assert!(
+        regen_multi_label.status.success(),
+        "{}",
+        String::from_utf8_lossy(&regen_multi_label.stderr)
+    );
+    assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    check();
 }
 
 #[test]

@@ -174,7 +174,17 @@ pub fn run(command: InitCiCommand) -> Result<()> {
     }
     let workflow_snapshots = workflow_snapshots_for_platform(workspace_root, platform)?;
     let inference = CiInference::from_workflows(&workflow_snapshots)?;
-    let inferred_pages = infer_codeberg_pages_from_workflows(&workflow_snapshots)?;
+    let inferred_pages = if command.primary_only {
+        None
+    } else {
+        infer_pages_from_workflows(
+            workspace_root,
+            platform,
+            &cfg,
+            &workflow_snapshots,
+            command.pages_repo.as_deref(),
+        )?
+    };
     let mut cli_overrides = ci_cli_overrides(&command);
     let publishable_count = metadata
         .packages
@@ -877,45 +887,43 @@ fn run_pages_only(command: &InitCiCommand) -> Result<()> {
     let pages_workflow = snapshots
         .iter()
         .find(|snapshot| workflow_name(&snapshot.relative_path) == Some("pages"));
-    let inferred_pages = if platform == Platform::Github {
-        match pages_workflow {
-            Some(workflow) if cfg.ci.pages.is_none() => {
-                let pages = registry::infer_github_pages_options(
-                    &workspace_root,
-                    &workflow.relative_path,
-                    &workflow.content,
-                    command.pages_repo.as_deref(),
-                )?;
-                Some(codeberg_pages_config(Some(&pages))?)
-            }
-            _ => None,
-        }
-    } else {
-        infer_codeberg_pages_from_workflows(&snapshots)?
-    };
+    let inferred_pages = infer_pages_from_workflows(
+        &workspace_root,
+        platform,
+        &cfg,
+        &snapshots,
+        command.pages_repo.as_deref(),
+    )?;
     let literal_runner = |snapshot: &WorkflowSnapshot| {
         snapshot.content.lines().find_map(|line| {
             let runner = line.trim().strip_prefix("runs-on: ")?;
-            (!runner.contains("${{")).then(|| runner.trim_matches('"').to_owned())
+            if runner.contains("${{") {
+                return None;
+            }
+            let labels = registry::parse_runs_on_line(runner);
+            (!labels.is_empty()).then_some(labels)
         })
     };
     let inferred_runner = pages_workflow
         .and_then(literal_runner)
-        .or(inference.runner)
+        .or_else(|| inference.runner.map(|label| vec![label]))
         .or_else(|| snapshots.iter().find_map(literal_runner));
 
     let runner = match platform {
-        Platform::Github => command
-            .runner
-            .as_deref()
-            .or(inferred_runner.as_deref())
-            .unwrap_or("ubuntu-latest"),
-        Platform::Forgejo => command
-            .runner
-            .as_deref()
-            .or(cfg.ci.runner.as_deref())
-            .or(inferred_runner.as_deref())
-            .context("Forgejo Pages generation requires --runner or [ci].runner")?,
+        Platform::Github => match command.runner.as_deref() {
+            Some(label) => ResolvedRunner::literal(label)?,
+            None => match inferred_runner {
+                Some(labels) => ResolvedRunner::from_labels(labels)?,
+                None => ResolvedRunner::literal("ubuntu-latest")?,
+            },
+        },
+        Platform::Forgejo => match command.runner.as_deref().or(cfg.ci.runner.as_deref()) {
+            Some(label) => ResolvedRunner::literal(label)?,
+            None => ResolvedRunner::from_labels(
+                inferred_runner
+                    .context("Forgejo Pages generation requires --runner or [ci].runner")?,
+            )?,
+        },
         Platform::Gitlab => unreachable!(),
     };
     let pages = codeberg_pages_options(&cfg, command, inferred_pages.as_ref())?;
@@ -932,7 +940,7 @@ fn run_pages_only(command: &InitCiCommand) -> Result<()> {
         .map(|pages| {
             ci::pages_file_with_nix_setup(
                 platform,
-                &ResolvedRunner::literal(runner)?,
+                &runner,
                 pages,
                 cfg.ci.nix_setup_action_ref.as_ref(),
             )
@@ -1544,7 +1552,17 @@ fn run_python(command: &InitCiCommand) -> Result<()> {
         return run_crow_python(command, workspace_root, &cfg, platform);
     }
     let workflow_snapshots = workflow_snapshots_for_platform(workspace_root, platform)?;
-    let inferred_pages = infer_codeberg_pages_from_workflows(&workflow_snapshots)?;
+    let inferred_pages = if command.primary_only {
+        None
+    } else {
+        infer_pages_from_workflows(
+            workspace_root,
+            platform,
+            &cfg,
+            &workflow_snapshots,
+            command.pages_repo.as_deref(),
+        )?
+    };
     let inference = CiInference::from_workflows(&workflow_snapshots)?;
     let mut cli_overrides = ci_cli_overrides(command);
     if cli_overrides.runtime.is_none() && cfg.ci.runtime.is_none() {
@@ -2296,7 +2314,8 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
     let with_artifacts = resolved.with_artifacts || with_homebrew || windows_packagers;
     let publish_crates =
         resolved.publish_crates || with_artifacts || with_homebrew || windows_packagers;
-    let inferred_pages = infer_codeberg_pages_from_workflows(&snapshots)?;
+    let inferred_pages =
+        infer_pages_from_workflows(workspace_root, platform, &cfg, &snapshots, None)?;
     let command = InitCiCommand {
         plan_json: false,
         primary_only: false,
@@ -3123,6 +3142,35 @@ fn resolve_codeberg_pages(
         source_branch,
         deploy_app,
     })
+}
+
+fn infer_pages_from_workflows(
+    workspace_root: &Path,
+    platform: Platform,
+    cfg: &ProjectConfig,
+    snapshots: &[WorkflowSnapshot],
+    pages_repo: Option<&str>,
+) -> Result<Option<CodebergPagesConfig>> {
+    if platform == Platform::Github {
+        if cfg.ci.pages.is_some() {
+            return Ok(None);
+        }
+        let Some(workflow) = snapshots
+            .iter()
+            .find(|snapshot| workflow_name(&snapshot.relative_path) == Some("pages"))
+        else {
+            return Ok(None);
+        };
+        let pages = registry::infer_github_pages_options(
+            workspace_root,
+            &workflow.relative_path,
+            &workflow.content,
+            pages_repo,
+        )?;
+        Ok(Some(codeberg_pages_config(Some(&pages))?))
+    } else {
+        infer_codeberg_pages_from_workflows(snapshots)
+    }
 }
 
 fn infer_codeberg_pages_from_workflows(

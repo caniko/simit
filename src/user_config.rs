@@ -433,6 +433,16 @@ impl ResolvedRunner {
             labels: vec![label.to_owned()],
         })
     }
+
+    pub(crate) fn from_labels(labels: Vec<String>) -> Result<Self> {
+        if labels.is_empty() {
+            bail!("runner labels cannot be empty");
+        }
+        for label in &labels {
+            validate_runner_label(label)?;
+        }
+        Ok(Self { name: None, labels })
+    }
 }
 
 impl RunnerKind {
