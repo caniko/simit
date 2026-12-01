@@ -467,7 +467,7 @@ fn nix_format_gate_supports_legacy_shells_and_propagates_formatter_failures() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(23));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(
             !log.exists(),
             "evaluation errors must not silently select Cargo formatting"
