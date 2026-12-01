@@ -317,12 +317,6 @@ fn build_workflow(
         };
         steps.push(step(ci::STEP_PROJECT_CHECK, image, command));
     } else {
-        if runtime == Runtime::Nix
-            && options.om_ci != OmCiMode::Replace
-            && let Some(command) = options.flake_check_command()
-        {
-            steps.push(step("nix-check", image, command.to_owned()));
-        }
         if options.repository_checks {
             steps.push(step(
                 if runtime == Runtime::Nix {
@@ -335,7 +329,7 @@ fn build_workflow(
                     // Crow preprocesses dollars before invoking the shell. Escape
                     // this generated shell/Nix command, including \${...}, so its
                     // runtime expressions survive that separate expansion layer.
-                    format!("{prefix}{}", ci::NIX_FORMAT_COMMAND.replace('$', "$$"))
+                    ci::NIX_FORMAT_COMMAND.replace('$', "$$")
                 } else {
                     with_rust_component(
                         "rustfmt",
@@ -343,6 +337,38 @@ fn build_workflow(
                     )
                 },
             ));
+        }
+        if options.repository_checks && options.with_audit {
+            let clone = "git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 clone --depth 1 https://github.com/RustSec/advisory-db.git";
+            let command = if runtime == Runtime::Nix {
+                let tools = "nix shell --extra-experimental-features 'nix-command flakes' nixpkgs#git nixpkgs#cargo-audit nixpkgs#cargo -c ";
+                format!(
+                    "if [ -f Cargo.lock ]; then {prefix}cargo metadata --format-version=1 --locked >/dev/null; else {prefix}cargo metadata --format-version=1 >/dev/null; fi && tmp=$$(mktemp -d) && trap 'rm -rf \"$$tmp\"' EXIT && {tools}{clone} \"$$tmp/advisory-db\" && {tools}cargo-audit audit --db \"$$tmp/advisory-db\" --no-fetch"
+                )
+            } else {
+                tool_command(
+                    Tool::Audit,
+                    &format!(
+                        "if [ -f Cargo.lock ]; then cargo metadata --format-version=1 --locked >/dev/null; else cargo metadata --format-version=1 >/dev/null; fi\n{clone} \"$bin/advisory-db\"\ncargo-audit audit --db \"$bin/advisory-db\" --no-fetch"
+                    ),
+                )
+            };
+            steps.push(step("cargo-audit", image, command));
+        }
+        if options.repository_checks && options.with_deny {
+            let command = match runtime {
+                Runtime::Cargo => {
+                    tool_command(Tool::Deny, "cargo-deny deny check bans licenses sources")
+                }
+                Runtime::Nix => format!("{prefix}cargo deny check bans licenses sources"),
+            };
+            steps.push(step("cargo-deny", image, command));
+        }
+        if runtime == Runtime::Nix
+            && options.om_ci != OmCiMode::Replace
+            && let Some(command) = options.flake_check_command()
+        {
+            steps.push(step("nix-check", image, command.to_owned()));
         }
         if options.om_ci != OmCiMode::Replace {
             if options.with_nextest && runtime == Runtime::Nix {
@@ -445,32 +471,6 @@ fn build_workflow(
                     .replace('$', "$$"),
             ));
         }
-        if options.repository_checks && options.with_audit {
-            let clone = "git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 clone --depth 1 https://github.com/RustSec/advisory-db.git";
-            let command = if runtime == Runtime::Nix {
-                let tools = "nix shell --extra-experimental-features 'nix-command flakes' nixpkgs#git nixpkgs#cargo-audit nixpkgs#cargo -c ";
-                format!(
-                    "tmp=$$(mktemp -d) && trap 'rm -rf \"$$tmp\"' EXIT && {tools}{clone} \"$$tmp/advisory-db\" && {tools}cargo-audit audit --db \"$$tmp/advisory-db\" --no-fetch"
-                )
-            } else {
-                tool_command(
-                    Tool::Audit,
-                    &format!(
-                        "{clone} \"$bin/advisory-db\"\ncargo-audit audit --db \"$bin/advisory-db\" --no-fetch"
-                    ),
-                )
-            };
-            steps.push(step("cargo-audit", image, command));
-        }
-        if options.repository_checks && options.with_deny {
-            let command = match runtime {
-                Runtime::Cargo => {
-                    tool_command(Tool::Deny, "cargo-deny deny check bans licenses sources")
-                }
-                Runtime::Nix => format!("{prefix}cargo deny check bans licenses sources"),
-            };
-            steps.push(step("cargo-deny", image, command));
-        }
         if options.repository_checks && options.om_ci != OmCiMode::Off {
             steps.push(
                 Step::new("om-ci", image)
@@ -518,14 +518,15 @@ fn build_workflow(
         steps.sort_by_key(|step| match step.name.as_str() {
             "project-setup" => 0,
             STEP_CARGO_FMT => 1,
-            name if name.starts_with(STEP_CARGO_CLIPPY) => 2,
+            "cargo-audit" | "cargo-deny" => 2,
+            name if name.starts_with(STEP_CARGO_CLIPPY) => 3,
             name if (name.starts_with(STEP_CARGO_TEST) || name.starts_with("cargo-nextest"))
                 && !name.ends_with("-doctests") =>
             {
-                3
+                4
             }
-            name if name.ends_with("-doctests") => 4,
-            _ => 5,
+            name if name.ends_with("-doctests") => 5,
+            _ => 6,
         });
         steps = vec![
             Step::new("cargo-ci", image).commands(steps.into_iter().flat_map(|step| step.commands)),
@@ -534,7 +535,7 @@ fn build_workflow(
     if runtime == Runtime::Cargo {
         for step in &mut steps {
             cargo_environment(step, config);
-            if !matches!(step.name.as_str(), "cargo-msrv" | "cargo-audit") {
+            if step.name != "cargo-msrv" {
                 pin_container_toolchain(step);
             }
         }

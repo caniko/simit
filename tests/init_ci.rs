@@ -3416,17 +3416,37 @@ fn crow_audit_provisions_database_in_its_own_step() {
             .find(|step| step["name"] == "cargo-audit")
             .unwrap();
         let commands = audit["commands"].as_sequence().unwrap();
-        assert_eq!(commands.len(), 1);
-        let raw_command = commands[0].as_str().unwrap();
+        let pinned = runtime == "cargo";
+        assert_eq!(commands.len(), 1 + usize::from(pinned));
+        if pinned {
+            assert!(commands[0].as_str().unwrap().contains("$$(rustup default)"));
+        }
+        let raw_command = commands.last().unwrap().as_str().unwrap();
         assert!(!raw_command.replace("$$", "").contains('$'));
         let command = raw_command.replace("$$", "$");
         assert!(!command.contains("cargo audit "));
+        if runtime == "nix" {
+            assert!(
+                command.contains(
+                    "nix develop -c cargo metadata --format-version=1 --locked >/dev/null"
+                ),
+                "{command}"
+            );
+            assert!(
+                command.contains("nix develop -c cargo metadata --format-version=1 >/dev/null"),
+                "{command}"
+            );
+        }
 
         let bin = root.join("bin");
         fs::create_dir(&bin).unwrap();
         let nix_bin = root.join("nix-bin");
         fs::create_dir(&nix_bin).unwrap();
         for (name, script) in [
+            (
+                "cargo",
+                "#!/bin/sh\n[ -z \"$FAIL_LOCK\" ] || exit 40\nif [ -f Cargo.lock ]; then [ \"$*\" = 'metadata --format-version=1 --locked' ] || exit 50; else [ \"$*\" = 'metadata --format-version=1' ] || exit 50; fi\n",
+            ),
             (
                 "git",
                 "#!/bin/sh\n[ -z \"$FAIL_CLONE\" ] || exit 41\n[ \"$1 $2 $3 $4 $5 $6 $7 $8\" = '-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 clone --depth 1 https://github.com/RustSec/advisory-db.git' ] || exit 42\nmkdir -p \"$9\"\ntouch \"$9/fixture\"\n",
@@ -3449,10 +3469,10 @@ fn crow_audit_provisions_database_in_its_own_step() {
             ),
             (
                 "nix",
-                "#!/bin/sh\n[ \"$1 $2 $3 $4 $5 $6 $7\" = 'shell --extra-experimental-features nix-command flakes nixpkgs#git nixpkgs#cargo-audit nixpkgs#cargo -c' ] || exit 45\nshift 7\nPATH=\"$NIX_BIN:$PATH\"\nexport PATH\nexec \"$@\"\n",
+                "#!/bin/sh\ncase \"$1\" in\n  develop) [ \"$2\" = -c ] && [ \"$3\" = cargo ] || exit 45; shift 2 ;;\n  shell) [ \"$1 $2 $3 $4 $5 $6 $7\" = 'shell --extra-experimental-features nix-command flakes nixpkgs#git nixpkgs#cargo-audit nixpkgs#cargo -c' ] && [ \"$8\" != cargo ] || exit 45; shift 7 ;;\n  *) exit 45 ;;\nesac\nPATH=\"$NIX_BIN:$PATH\"\nexport PATH\nexec \"$@\"\n",
             ),
         ] {
-            let path = if name == "git" && runtime == "nix" {
+            let path = if matches!(name, "git" | "cargo") && runtime == "nix" {
                 nix_bin.join(name)
             } else {
                 bin.join(name)
@@ -3466,6 +3486,7 @@ fn crow_audit_provisions_database_in_its_own_step() {
         for (failure, expected, cargo_home, existing) in [
             ("", 0, false, false),
             ("", 0, true, true),
+            ("FAIL_LOCK", 40, false, true),
             ("FAIL_CLONE", 41, false, true),
             ("FAIL_AUDIT", 44, false, true),
             ("FAIL_DOWNLOAD", 46, false, true),
@@ -3555,7 +3576,8 @@ fn crow_prebuilt_cargo_tools_run_in_their_own_gate_containers() {
         let command = |name: &str| {
             let step = steps.iter().find(|step| step["name"] == name).unwrap();
             let commands = step["commands"].as_sequence().unwrap();
-            let pinned = runtime == "cargo" && matches!(name, "cargo-deny" | "cargo-nextest");
+            let pinned = runtime == "cargo"
+                && matches!(name, "cargo-audit" | "cargo-deny" | "cargo-nextest");
             assert_eq!(commands.len(), 1 + usize::from(pinned), "{name}");
             if pinned {
                 assert!(commands[0].as_str().unwrap().contains("$$(rustup default)"));
@@ -4135,6 +4157,10 @@ fn github_nix_can_generate_github_pages_workflow() {
             "caniko/plinth",
             "--pages-canonical-domain",
             "plinth.tartanoglu.com",
+            "--pages-site-output",
+            ".#public-site",
+            "--pages-source-branch",
+            "docs",
         ])
         .status()
         .unwrap();
@@ -4146,18 +4172,67 @@ fn github_nix_can_generate_github_pages_workflow() {
     assert_eq!(value["concurrency"]["group"], "github-pages");
     assert_eq!(value["concurrency"]["cancel-in-progress"], false);
     assert!(value["on"]["workflow_dispatch"].is_null());
-    assert_eq!(value["on"]["push"]["branches"][0], "trunk");
+    assert_eq!(value["on"]["push"]["branches"][0], "docs");
     let ci: serde_yaml::Value =
         serde_yaml::from_str(&read(&temp.path().join(".github/workflows/ci.yaml"))).unwrap();
     assert_ne!(ci["concurrency"]["group"], value["concurrency"]["group"]);
     assert_eq!(ci["concurrency"]["cancel-in-progress"], true);
-    assert!(pages.contains("permissions:\n  contents: read\n  pages: write\n  id-token: write"));
-    assert!(pages.contains("uses: actions/checkout@"));
-    assert!(pages.contains("uses: actions/configure-pages@"));
-    assert!(pages.contains("uses: actions/upload-pages-artifact@"));
-    assert!(pages.contains("uses: actions/deploy-pages@"));
-    assert!(pages.contains("environment:\n      name: github-pages\n      url: ${{ steps.deployment.outputs.page_url }}"));
-    assert!(pages.contains("nix build .#site --out-link result-pages-site"));
+    let permissions = value["permissions"].as_mapping().unwrap();
+    assert_eq!(permissions.len(), 1);
+    assert_eq!(value["permissions"]["contents"], "read");
+    let jobs = value["jobs"].as_mapping().unwrap();
+    assert_eq!(jobs.len(), 2);
+    let build = &value["jobs"]["build"];
+    let deploy = &value["jobs"]["deploy"];
+    assert_eq!(build["runs-on"], "ubuntu-latest");
+    assert_eq!(deploy["runs-on"], "ubuntu-latest");
+    assert_eq!(deploy["needs"], "build");
+    assert_eq!(deploy["permissions"].as_mapping().unwrap().len(), 2);
+    assert_eq!(deploy["permissions"]["pages"], "write");
+    assert_eq!(deploy["permissions"]["id-token"], "write");
+    assert_eq!(deploy["environment"]["name"], "github-pages");
+    assert_eq!(
+        deploy["environment"]["url"],
+        "${{ steps.deployment.outputs.page_url }}"
+    );
+    let artifact = "github-pages-${{ github.run_attempt }}";
+    assert_eq!(build["outputs"]["artifact_name"], artifact);
+    let steps = build["steps"].as_sequence().unwrap();
+    assert!(
+        steps[0]["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/checkout@")
+    );
+    let upload = steps.last().unwrap();
+    assert!(
+        upload["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/upload-pages-artifact@")
+    );
+    assert_eq!(upload["with"]["name"], artifact);
+    assert_eq!(upload["with"]["path"], "result-pages-site");
+    let steps = deploy["steps"].as_sequence().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert!(
+        steps[0]["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/configure-pages@")
+    );
+    assert!(
+        steps[1]["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/deploy-pages@")
+    );
+    assert_eq!(steps[1]["id"], "deployment");
+    assert_eq!(
+        steps[1]["with"]["artifact_name"],
+        "${{ needs.build.outputs.artifact_name }}"
+    );
+    assert!(pages.contains("nix build .#public-site --out-link result-pages-site"));
     assert!(!pages.contains("--no-link"));
     assert!(pages.contains("grep -qx plinth.tartanoglu.com result-pages-site/.domains"));
     assert!(!pages.contains("CODEBERG_TOKEN"));
@@ -4165,7 +4240,61 @@ fn github_nix_can_generate_github_pages_workflow() {
     let setup = pages.find("run: echo prepare-pages-cache").unwrap();
     assert!(pages.find("- name: Install Nix").unwrap() < setup);
     assert!(setup < pages.find("- name: Build Pages site").unwrap());
-    let check = simit_with_user_config(temp.path())
+    let check = || {
+        let output = simit_with_user_config(temp.path())
+            .current_dir(temp.path())
+            .args([
+                "init",
+                "ci",
+                "--pages-only",
+                "--platform",
+                "github",
+                "--check",
+                "--diff",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    check();
+
+    // Infer Pages fields from the two jobs even when the primary CI uses a
+    // different runner and the project only declares shared setup.
+    fs::write(
+        temp.path().join("simit.toml"),
+        "[ci]\nextra_setup = [\"echo prepare-pages-cache\"]\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/caniko/plinth",
+        ],
+    ] {
+        let output = Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let ci_path = temp.path().join(".github/workflows/ci.yaml");
+    fs::write(
+        &ci_path,
+        read(&ci_path).replace("runs-on: ubuntu-latest", "runs-on: ubuntu-24.04"),
+    )
+    .unwrap();
+    check();
+
+    // Passing `--pages-repo` explicitly must still preserve inferred branch/site fields.
+    let override_check = simit_with_user_config(temp.path())
         .current_dir(temp.path())
         .args([
             "init",
@@ -4173,15 +4302,428 @@ fn github_nix_can_generate_github_pages_workflow() {
             "--pages-only",
             "--platform",
             "github",
+            "--with-codeberg-pages",
+            "--pages-repo",
+            "caniko/plinth",
             "--check",
             "--diff",
         ])
         .output()
         .unwrap();
     assert!(
-        check.status.success(),
+        override_check.status.success(),
         "{}",
-        String::from_utf8_lossy(&check.stderr)
+        String::from_utf8_lossy(&override_check.stderr)
+    );
+
+    // Full CI regeneration without `[ci.pages]` must retain the managed GitHub
+    // Pages workflow and preserve its runner rather than moving it to the primary CI runner.
+    let assert_full_plan_pages = |expected_runs_on: &str| {
+        let full_plan = simit_with_user_config(temp.path())
+            .current_dir(temp.path())
+            .args(["init", "ci", "--platform", "github", "--plan-json"])
+            .output()
+            .unwrap();
+        assert!(
+            full_plan.status.success(),
+            "{}",
+            String::from_utf8_lossy(&full_plan.stderr)
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&full_plan.stdout).unwrap();
+        let files = plan["files"].as_array().unwrap();
+        let pages_entry = files
+            .iter()
+            .find(|file| file["relative_path"] == ".github/workflows/pages.yaml")
+            .unwrap_or_else(|| panic!("expected pages.yaml in full CI plan: {plan}"));
+        let pages_yaml: serde_yaml::Value =
+            serde_yaml::from_str(pages_entry["content"].as_str().unwrap()).unwrap();
+        let expected: serde_yaml::Value = serde_yaml::from_str(expected_runs_on).unwrap();
+        assert_eq!(pages_yaml["jobs"]["build"]["runs-on"], expected);
+        assert_eq!(pages_yaml["jobs"]["deploy"]["runs-on"], expected);
+        let obsolete = plan["obsolete"].as_array().unwrap();
+        assert!(
+            !obsolete
+                .iter()
+                .any(|path| path == ".github/workflows/pages.yaml"),
+            "pages.yaml must not be classified as obsolete: {plan}"
+        );
+    };
+    assert_full_plan_pages("ubuntu-latest");
+
+    // `--pages-only` and full regeneration must preserve multi-label runners such as `["self-hosted", "linux"]`.
+    let pages_path = temp.path().join(".github/workflows/pages.yaml");
+    fs::write(
+        &pages_path,
+        read(&pages_path).replace(
+            "runs-on: ubuntu-latest",
+            r#"runs-on: ["self-hosted", "linux"]"#,
+        ),
+    )
+    .unwrap();
+    let regen_multi_label = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--pages-only", "--platform", "github"])
+        .output()
+        .unwrap();
+    assert!(
+        regen_multi_label.status.success(),
+        "{}",
+        String::from_utf8_lossy(&regen_multi_label.stderr)
+    );
+    assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    check();
+    assert_full_plan_pages(r#"["self-hosted", "linux"]"#);
+}
+
+#[test]
+fn nix_only_github_full_plan_retains_inferred_pages_workflow() {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/caniko/plinth",
+        ],
+    ] {
+        let output = Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let status = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--pages-only",
+            "--platform",
+            "github",
+            "--with-codeberg-pages",
+            "--pages-repo",
+            "caniko/plinth",
+            "--pages-site-output",
+            ".#public-site",
+            "--pages-source-branch",
+            "docs",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+
+    let pages_path = temp.path().join(".github/workflows/pages.yaml");
+    fs::write(
+        &pages_path,
+        read(&pages_path).replace(
+            "runs-on: ubuntu-latest",
+            r#"runs-on: ["self-hosted", "linux"]"#,
+        ),
+    )
+    .unwrap();
+
+    let full_plan = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--plan-json"])
+        .output()
+        .unwrap();
+    assert!(
+        full_plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full_plan.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&full_plan.stdout).unwrap();
+    let files = plan["files"].as_array().unwrap();
+    let pages_entry = files
+        .iter()
+        .find(|file| file["relative_path"] == ".github/workflows/pages.yaml")
+        .unwrap_or_else(|| panic!("expected pages.yaml in Nix-only full CI plan: {plan}"));
+    let pages_content = pages_entry["content"].as_str().unwrap();
+    assert!(pages_content.contains("nix build .#public-site --out-link result-pages-site"));
+    assert!(pages_content.contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    let obsolete = plan["obsolete"].as_array().unwrap();
+    assert!(
+        !obsolete
+            .iter()
+            .any(|path| path == ".github/workflows/pages.yaml"),
+        "pages.yaml must not be classified as obsolete in Nix-only plan: {plan}"
+    );
+
+    // Generating the full Nix-only CI must pass `audit_ci` with no false drift
+    // even when primary CI uses `ubuntu-latest` and Pages uses `["self-hosted", "linux"]`.
+    let regen = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github"])
+        .output()
+        .unwrap();
+    assert!(
+        regen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&regen.stderr)
+    );
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+    assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    assert!(
+        read(&temp.path().join(".github/workflows/ci.yaml")).contains("runs-on: ubuntu-latest")
+    );
+    let audit = simit::registry::audit_ci(temp.path()).unwrap();
+    assert_eq!(
+        audit.status,
+        simit::registry::FeatureStatus::Managed,
+        "unexpected Nix-only audit status: {audit:?}"
+    );
+
+    // Drifting `ci.yaml` must suggest a repair command that omits `--runner`,
+    // and following that repair command must preserve `pages.yaml`'s runner.
+    let ci_path = temp.path().join(".github/workflows/ci.yaml");
+    fs::write(&ci_path, format!("{}\n# drift\n", read(&ci_path))).unwrap();
+    let check_drift = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--check"])
+        .output()
+        .unwrap();
+    assert!(!check_drift.status.success());
+    let stderr = String::from_utf8_lossy(&check_drift.stderr);
+    assert!(
+        stderr
+            .contains("run `simit init ci --platform github --ci-provider actions --runtime nix`"),
+        "unexpected Nix-only remediation: {stderr}"
+    );
+    assert!(
+        !stderr.contains("--runner"),
+        "remediation must not override inferred Pages runner: {stderr}"
+    );
+    let audit_json = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["projects", "audit", "--json", "."])
+        .output()
+        .unwrap();
+    let audit_stdout = String::from_utf8_lossy(&audit_json.stdout);
+    assert!(
+        audit_stdout.contains("simit init ci --platform github --runtime nix")
+            && !audit_stdout.contains("--runner"),
+        "projects audit remediation must not inject --runner: {audit_stdout}"
+    );
+    let repair = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "github",
+            "--ci-provider",
+            "actions",
+            "--runtime",
+            "nix",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        repair.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+
+    // A non-default scalar primary CI runner (`ubuntu-24.04`) with no `[ci].runner`
+    // and distinct multi-label Pages runner must also audit clean, emit a repair
+    // command without `--runner`, and preserve both runners when repaired.
+    let regen_primary = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "github",
+            "--runner",
+            "ubuntu-24.04",
+            "--primary-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        regen_primary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&regen_primary.stderr)
+    );
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+    fs::write(&ci_path, format!("{}\n# drift\n", read(&ci_path))).unwrap();
+    let audit_non_default = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["projects", "audit", "--json", "."])
+        .output()
+        .unwrap();
+    let audit_non_default_stdout = String::from_utf8_lossy(&audit_non_default.stdout);
+    assert!(
+        audit_non_default_stdout.contains("simit init ci --platform github --runtime nix")
+            && !audit_non_default_stdout.contains("--runner"),
+        "projects audit remediation must preserve both runners: {audit_non_default_stdout}"
+    );
+    let repair_non_default = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .unwrap();
+    assert!(
+        repair_non_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair_non_default.stderr)
+    );
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+    assert!(read(&ci_path).contains("runs-on: ubuntu-24.04"));
+    assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+
+    // Replacing Pages `runs-on` with an expression must report drift consistently
+    // in both `audit_ci` and `init ci --check`.
+    fs::write(
+        &pages_path,
+        read(&pages_path).replace(
+            r#"runs-on: ["self-hosted", "linux"]"#,
+            "runs-on: ${{ vars.PAGES_RUNNER }}",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Drift
+    );
+    let check_expr = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--check"])
+        .output()
+        .unwrap();
+    assert!(!check_expr.status.success());
+}
+
+#[test]
+fn nix_only_forgejo_repair_preserves_distinct_pages_runner_with_persisted_config() {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+
+    // Generate Forgejo Nix-only CI on `atlas` and Pages on `pages-runner`,
+    // then drop `simit.toml` to simulate an existing unconfigured checkout.
+    let init_primary = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "forgejo",
+            "--runner",
+            "atlas",
+            "--primary-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_primary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_primary.stderr)
+    );
+    let init_pages = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--pages-only",
+            "--platform",
+            "forgejo",
+            "--runner",
+            "pages-runner",
+            "--with-codeberg-pages",
+            "--pages-repo",
+            "caniko/plinth",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_pages.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_pages.stderr)
+    );
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+
+    let ci_path = temp.path().join(".forgejo/workflows/ci.yaml");
+    let pages_path = temp.path().join(".forgejo/workflows/pages.yaml");
+    assert!(read(&ci_path).contains("runs-on: atlas"));
+    assert!(read(&pages_path).contains("runs-on: pages-runner"));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+
+    // Introduce drift, run the first repair (which persists `simit.toml`), and
+    // verify audit, `--check`, and a second repair all stay clean and keep both runners.
+    fs::write(&ci_path, format!("{}\n# drift\n", read(&ci_path))).unwrap();
+    let repair1 = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "forgejo", "--runtime", "nix"])
+        .output()
+        .unwrap();
+    assert!(
+        repair1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair1.stderr)
+    );
+    assert!(temp.path().join("simit.toml").is_file());
+    assert!(read(&ci_path).contains("runs-on: atlas"));
+    assert!(read(&pages_path).contains("runs-on: pages-runner"));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
+
+    let check_after = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "forgejo",
+            "--runtime",
+            "nix",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check_after.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check_after.stderr)
+    );
+
+    let repair2 = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "forgejo", "--runtime", "nix"])
+        .output()
+        .unwrap();
+    assert!(
+        repair2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair2.stderr)
+    );
+    assert!(read(&ci_path).contains("runs-on: atlas"));
+    assert!(read(&pages_path).contains("runs-on: pages-runner"));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
     );
 }
 

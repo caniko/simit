@@ -5,6 +5,66 @@ use std::fs;
 use super::{init_package, simit};
 
 #[test]
+fn dependency_gates_precede_nextest_clippy_and_doctests() {
+    for (runtime, combine) in [("cargo", false), ("cargo", true), ("nix", false)] {
+        let temp = init_package(runtime == "nix");
+        let root = temp.path();
+        fs::write(root.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+        let flake_check = if runtime == "nix" {
+            "nix_flake_check = true\n"
+        } else {
+            ""
+        };
+        fs::write(
+            root.join("simit.toml"),
+            format!(
+                "[ci]\nplatform = 'forgejo'\nprovider = 'crow'\nruntime = '{runtime}'\nwith_audit = true\nwith_deny = true\nwith_nextest = true\n{flake_check}[ci.crow]\ncombine_steps = {combine}\n"
+            ),
+        )
+        .unwrap();
+        let output = simit()
+            .current_dir(root)
+            .args(["init", "ci"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = fs::read_to_string(root.join(".crow/build.yaml")).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        let commands = yaml["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .flat_map(|step| step["commands"].as_sequence().unwrap())
+            .map(|command| command.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let position = |text| {
+            commands.find(text).unwrap_or_else(|| {
+                panic!("missing {text:?} ({runtime}, combine={combine}):\n{commands}")
+            })
+        };
+        let deny = if runtime == "nix" {
+            "cargo deny check"
+        } else {
+            "cargo-deny deny check"
+        };
+        for gate in ["cargo-audit audit --db", deny] {
+            let doctests = if runtime == "nix" {
+                "cargo test --doc"
+            } else {
+                "cargo test --locked --doc"
+            };
+            for later in ["nextest run", "cargo clippy", doctests] {
+                assert!(position(gate) < position(later), "{commands}");
+            }
+            if runtime == "nix" {
+                assert!(position(gate) < position("nix flake check"), "{commands}");
+            }
+        }
+    }
+}
+
+#[test]
 fn native_manual_gate_does_not_affect_inference_and_cargo_runtime_survives_without_workflows() {
     let temp = init_package(true);
     let root = temp.path();

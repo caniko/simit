@@ -7,8 +7,9 @@ use super::{
     push_github_read_permissions, push_independent_source_concurrency,
     push_install_nix_step_with_cache, push_job_env, push_member_job_name,
     push_nix_cargo_bin_path_step, push_nix_cargo_cache_steps, push_nix_ci_legacy_steps,
-    push_required_env_step, push_required_gate_jobs, push_required_secrets_header,
-    push_sccache_stats_step, push_source_head_checkout, runs_on, trim_trailing_blank_lines,
+    push_quality_ci_steps, push_required_env_step, push_required_gate_jobs,
+    push_required_secrets_header, push_sccache_stats_step, push_source_head_checkout, runs_on,
+    trim_trailing_blank_lines,
 };
 use std::fmt::Write as _;
 
@@ -105,11 +106,14 @@ pub(super) fn render(
             _ => {
                 let mut rust_options = options.clone();
                 rust_options.nix_flake_check = false;
-                if options.repository_checks && options.check_command.is_none() {
-                    write!(
-                        workflow,
-                        "      - name: Format check\n        run: |\n          nix develop -c {NIX_FORMAT_COMMAND}\n\n"
-                    ).expect("write");
+                if options.check_command.is_none() {
+                    if options.repository_checks {
+                        write!(
+                            workflow,
+                            "      - name: Format check\n        run: |\n          # shellcheck disable=SC2016\n          {NIX_FORMAT_COMMAND}\n\n"
+                        ).expect("write");
+                    }
+                    push_quality_ci_steps(&mut workflow, Runtime::Nix, &rust_options);
                 }
                 push_nix_ci_legacy_steps(
                     &mut workflow,

@@ -174,7 +174,17 @@ pub fn run(command: InitCiCommand) -> Result<()> {
     }
     let workflow_snapshots = workflow_snapshots_for_platform(workspace_root, platform)?;
     let inference = CiInference::from_workflows(&workflow_snapshots)?;
-    let inferred_pages = infer_codeberg_pages_from_workflows(&workflow_snapshots)?;
+    let inferred_pages = if command.primary_only {
+        None
+    } else {
+        infer_pages_from_workflows(
+            workspace_root,
+            platform,
+            &cfg,
+            &workflow_snapshots,
+            command.pages_repo.as_deref(),
+        )?
+    };
     let mut cli_overrides = ci_cli_overrides(&command);
     let publishable_count = metadata
         .packages
@@ -552,9 +562,14 @@ pub fn run(command: InitCiCommand) -> Result<()> {
         codeberg_pages_options(&cfg, &command, inferred_pages.as_ref())?
     };
     if let Some(pages) = &pages {
+        let pages_runner = pages_runner_from_snapshots(
+            command.runner.as_deref(),
+            &workflow_snapshots,
+            &runners.ci,
+        )?;
         files.push(ci::pages_file_with_nix_setup(
             platform,
-            &runners.ci,
+            &pages_runner,
             pages,
             cfg.ci.nix_setup_action_ref.as_ref(),
         )?);
@@ -874,28 +889,40 @@ fn run_pages_only(command: &InitCiCommand) -> Result<()> {
     crate::render::workflow_templates::validate_backend(&cfg.ci, CiProvider::Actions, platform)?;
     let snapshots = workflow_snapshots_for_platform(&workspace_root, platform)?;
     let inference = CiInference::from_workflows(&snapshots)?;
-    let inferred_pages = infer_codeberg_pages_from_workflows(&snapshots)?;
-    let inferred_runner = inference.runner.or_else(|| {
-        snapshots.iter().find_map(|snapshot| {
-            snapshot.content.lines().find_map(|line| {
-                let runner = line.trim().strip_prefix("runs-on: ")?;
-                (!runner.contains("${{")).then(|| runner.trim_matches('"').to_owned())
-            })
-        })
-    });
+    let pages_workflow = snapshots
+        .iter()
+        .find(|snapshot| workflow_name(&snapshot.relative_path) == Some("pages"));
+    let inferred_pages = infer_pages_from_workflows(
+        &workspace_root,
+        platform,
+        &cfg,
+        &snapshots,
+        command.pages_repo.as_deref(),
+    )?;
+    let inferred_runner = pages_workflow
+        .and_then(literal_runner_from_workflow)
+        .or_else(|| inference.runner.map(|label| vec![label]))
+        .or_else(|| snapshots.iter().find_map(literal_runner_from_workflow));
 
     let runner = match platform {
-        Platform::Github => command
-            .runner
-            .as_deref()
-            .or(inferred_runner.as_deref())
-            .unwrap_or("ubuntu-latest"),
-        Platform::Forgejo => command
-            .runner
-            .as_deref()
-            .or(cfg.ci.runner.as_deref())
-            .or(inferred_runner.as_deref())
-            .context("Forgejo Pages generation requires --runner or [ci].runner")?,
+        Platform::Github => match command.runner.as_deref() {
+            Some(label) => ResolvedRunner::literal(label)?,
+            None => match inferred_runner {
+                Some(labels) => ResolvedRunner::from_labels(labels)?,
+                None => ResolvedRunner::literal("ubuntu-latest")?,
+            },
+        },
+        Platform::Forgejo => match command.runner.as_deref() {
+            Some(label) => ResolvedRunner::literal(label)?,
+            None => match pages_workflow
+                .and_then(literal_runner_from_workflow)
+                .or_else(|| cfg.ci.runner.as_deref().map(|label| vec![label.to_owned()]))
+                .or(inferred_runner)
+            {
+                Some(labels) => ResolvedRunner::from_labels(labels)?,
+                None => bail!("Forgejo Pages generation requires --runner or [ci].runner"),
+            },
+        },
         Platform::Gitlab => unreachable!(),
     };
     let pages = codeberg_pages_options(&cfg, command, inferred_pages.as_ref())?;
@@ -912,7 +939,7 @@ fn run_pages_only(command: &InitCiCommand) -> Result<()> {
         .map(|pages| {
             ci::pages_file_with_nix_setup(
                 platform,
-                &ResolvedRunner::literal(runner)?,
+                &runner,
                 pages,
                 cfg.ci.nix_setup_action_ref.as_ref(),
             )
@@ -1212,6 +1239,17 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
         }
     }
 
+    let workflow_snapshots = if provider == CiProvider::Actions && platform != Platform::Gitlab {
+        workflow_snapshots_for_platform(workspace_root, platform)?
+    } else {
+        Vec::new()
+    };
+    let inferred_primary_runner = workflow_snapshots
+        .iter()
+        .filter(|snapshot| workflow_name(&snapshot.relative_path) != Some("pages"))
+        .find_map(literal_runner_from_workflow)
+        .filter(|labels| labels.len() == 1)
+        .and_then(|mut labels| labels.pop());
     let runner = match platform {
         Platform::Github if !system_runners.is_empty() => system_runners
             .values()
@@ -1222,11 +1260,13 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
             .runner
             .as_deref()
             .or(cfg.ci.runner.as_deref())
+            .or(inferred_primary_runner.as_deref())
             .unwrap_or("ubuntu-latest"),
         Platform::Forgejo => command
             .runner
             .as_deref()
             .or(cfg.ci.runner.as_deref())
+            .or(inferred_primary_runner.as_deref())
             .context("Nix-only Forgejo CI requires --runner")?,
         Platform::Gitlab => command
             .runner
@@ -1235,10 +1275,24 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
             .unwrap_or("shared"),
     };
     let runner = runner.to_owned();
+    let inferred_pages = if command.primary_only
+        || provider != CiProvider::Actions
+        || platform == Platform::Gitlab
+    {
+        None
+    } else {
+        infer_pages_from_workflows(
+            workspace_root,
+            platform,
+            &cfg,
+            &workflow_snapshots,
+            command.pages_repo.as_deref(),
+        )?
+    };
     let pages = if command.primary_only {
         None
     } else {
-        codeberg_pages_options(&cfg, command, None)?
+        codeberg_pages_options(&cfg, command, inferred_pages.as_ref())?
     };
     let mut crow = cfg.ci.crow.clone();
     if let Some(format) = command.crow_format {
@@ -1331,9 +1385,15 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
         }
         files.extend(prebuild_files(&cfg, cfg.ci.crow.format)?);
         if let Some(pages) = &pages {
+            let fallback_runner = ResolvedRunner::literal(&runner)?;
+            let pages_runner = pages_runner_from_snapshots(
+                command.runner.as_deref(),
+                &workflow_snapshots,
+                &fallback_runner,
+            )?;
             files.push(ci::pages_file_with_nix_setup(
                 platform,
-                &ResolvedRunner::literal(&runner)?,
+                &pages_runner,
                 pages,
                 cfg.ci.nix_setup_action_ref.as_ref(),
             )?);
@@ -1342,7 +1402,12 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
     };
     let mut remediation = regeneration_base(command, CiBackend::from_parts(provider, platform)?);
     remediation.push_str(" --runtime nix");
-    if system_runners.is_empty() {
+    if system_runners.is_empty()
+        && (command.runner.is_some()
+            || (platform == Platform::Forgejo
+                && cfg.ci.runner.is_none()
+                && inferred_primary_runner.is_none()))
+    {
         write!(remediation, " --runner {}", shell_word(&runner)).expect("write");
     }
     let message = if system_runners.is_empty() {
@@ -1368,6 +1433,8 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
         }
         if command.with_codeberg_pages {
             persisted_ci.pages = Some(codeberg_pages_config(pages.as_ref())?);
+        } else if let Some(pages) = persisted_ci.pages.clone().or(inferred_pages) {
+            persisted_ci.pages = Some(pages);
         }
         Some(persisted_ci)
     };
@@ -1524,7 +1591,17 @@ fn run_python(command: &InitCiCommand) -> Result<()> {
         return run_crow_python(command, workspace_root, &cfg, platform);
     }
     let workflow_snapshots = workflow_snapshots_for_platform(workspace_root, platform)?;
-    let inferred_pages = infer_codeberg_pages_from_workflows(&workflow_snapshots)?;
+    let inferred_pages = if command.primary_only {
+        None
+    } else {
+        infer_pages_from_workflows(
+            workspace_root,
+            platform,
+            &cfg,
+            &workflow_snapshots,
+            command.pages_repo.as_deref(),
+        )?
+    };
     let inference = CiInference::from_workflows(&workflow_snapshots)?;
     let mut cli_overrides = ci_cli_overrides(command);
     if cli_overrides.runtime.is_none() && cfg.ci.runtime.is_none() {
@@ -1599,9 +1676,14 @@ fn run_python(command: &InitCiCommand) -> Result<()> {
         codeberg_pages_options(&cfg, command, inferred_pages.as_ref())?
     };
     if let Some(pages) = &pages {
+        let pages_runner = pages_runner_from_snapshots(
+            command.runner.as_deref(),
+            &workflow_snapshots,
+            &runners.ci,
+        )?;
         files.push(ci::pages_file_with_nix_setup(
             platform,
-            &runners.ci,
+            &pages_runner,
             pages,
             cfg.ci.nix_setup_action_ref.as_ref(),
         )?);
@@ -2169,25 +2251,23 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
                 continue;
             }
             let cfg = ProjectConfig::load(workspace_root).unwrap_or_default();
-            let runner = if cfg.ci.nix_system_runners.is_empty() {
-                cfg.ci.runner.or_else(|| {
-                    snapshots.iter().find_map(|snapshot| {
-                        snapshot.content.lines().find_map(|line| {
-                            let runner = line.trim().strip_prefix("runs-on: ")?;
-                            (!runner.contains("${{")).then(|| runner.to_owned())
-                        })
-                    })
-                })
-            } else {
-                None
-            };
             let mut command = format!(
                 "simit init ci --platform {} --runtime nix",
                 platform.as_str()
             );
-            if let Some(runner) = runner {
-                command.push_str(" --runner ");
-                command.push_str(&runner);
+            if platform == Platform::Forgejo
+                && cfg.ci.nix_system_runners.is_empty()
+                && cfg.ci.runner.is_none()
+                && !snapshots
+                    .iter()
+                    .any(|snapshot| workflow_name(&snapshot.relative_path) != Some("pages"))
+                && let Some(runner) = snapshots
+                    .iter()
+                    .find_map(literal_runner_from_workflow)
+                    .filter(|labels| labels.len() == 1)
+                    .and_then(|mut labels| labels.pop())
+            {
+                write!(command, " --runner {}", shell_word(&runner)).expect("write");
             }
             return Ok(Some(command));
         }
@@ -2276,7 +2356,8 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
     let with_artifacts = resolved.with_artifacts || with_homebrew || windows_packagers;
     let publish_crates =
         resolved.publish_crates || with_artifacts || with_homebrew || windows_packagers;
-    let inferred_pages = infer_codeberg_pages_from_workflows(&snapshots)?;
+    let inferred_pages =
+        infer_pages_from_workflows(workspace_root, platform, &cfg, &snapshots, None)?;
     let command = InitCiCommand {
         plan_json: false,
         primary_only: false,
@@ -3103,6 +3184,57 @@ fn resolve_codeberg_pages(
         source_branch,
         deploy_app,
     })
+}
+
+fn literal_runner_from_workflow(snapshot: &WorkflowSnapshot) -> Option<Vec<String>> {
+    registry::literal_runner_labels(&snapshot.content)
+}
+
+fn pages_runner_from_snapshots(
+    explicit_runner: Option<&str>,
+    snapshots: &[WorkflowSnapshot],
+    fallback: &ResolvedRunner,
+) -> Result<ResolvedRunner> {
+    if explicit_runner.is_some() {
+        return Ok(fallback.clone());
+    }
+    if let Some(labels) = snapshots
+        .iter()
+        .find(|snapshot| workflow_name(&snapshot.relative_path) == Some("pages"))
+        .and_then(literal_runner_from_workflow)
+    {
+        return ResolvedRunner::from_labels(labels);
+    }
+    Ok(fallback.clone())
+}
+
+fn infer_pages_from_workflows(
+    workspace_root: &Path,
+    platform: Platform,
+    cfg: &ProjectConfig,
+    snapshots: &[WorkflowSnapshot],
+    pages_repo: Option<&str>,
+) -> Result<Option<CodebergPagesConfig>> {
+    if platform == Platform::Github {
+        if cfg.ci.pages.is_some() {
+            return Ok(None);
+        }
+        let Some(workflow) = snapshots
+            .iter()
+            .find(|snapshot| workflow_name(&snapshot.relative_path) == Some("pages"))
+        else {
+            return Ok(None);
+        };
+        let pages = registry::infer_github_pages_options(
+            workspace_root,
+            &workflow.relative_path,
+            &workflow.content,
+            pages_repo,
+        )?;
+        Ok(Some(codeberg_pages_config(Some(&pages))?))
+    } else {
+        infer_codeberg_pages_from_workflows(snapshots)
+    }
 }
 
 fn infer_codeberg_pages_from_workflows(

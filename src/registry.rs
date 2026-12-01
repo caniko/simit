@@ -1238,9 +1238,10 @@ fn infer_expected_primary_ci_files(
             )?);
         }
         if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
+            let pages_runner = audit_pages_runner(marked, &runner)?;
             files.push(ci::pages_file_with_nix_setup(
                 platform,
-                &runner,
+                &pages_runner,
                 &pages,
                 config.ci.nix_setup_action_ref.as_ref(),
             )?);
@@ -1256,6 +1257,17 @@ fn infer_expected_primary_ci_files(
         if platform == Platform::Gitlab {
             return gitlab_flake_files(&config);
         }
+        let inferred_runner =
+            if config.ci.runner.is_none() && config.ci.nix_system_runners.is_empty() {
+                marked
+                    .iter()
+                    .filter(|workflow| workflow_name(&workflow.relative_path) != Some("pages"))
+                    .find_map(|workflow| literal_runner_labels(&workflow.content))
+                    .filter(|labels| labels.len() == 1)
+                    .and_then(|mut labels| labels.pop())
+            } else {
+                None
+            };
         let runner = config
             .ci
             .runner
@@ -1268,14 +1280,7 @@ fn infer_expected_primary_ci_files(
                     .next()
                     .map(String::as_str)
             })
-            .or_else(|| {
-                marked.iter().find_map(|workflow| {
-                    workflow.content.lines().find_map(|line| {
-                        let runner = line.trim().strip_prefix("runs-on: ")?;
-                        (!runner.contains("${{")).then_some(runner)
-                    })
-                })
-            })
+            .or(inferred_runner.as_deref())
             .unwrap_or("ubuntu-latest");
         let runner = ResolvedRunner::literal(runner)?;
         let generated = ci::nix_flake_ci_file_with_events(
@@ -1314,9 +1319,10 @@ fn infer_expected_primary_ci_files(
             &runner,
         )?);
         if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
+            let pages_runner = audit_pages_runner(marked, &runner)?;
             files.push(ci::pages_file_with_nix_setup(
                 platform,
-                &runner,
+                &pages_runner,
                 &pages,
                 config.ci.nix_setup_action_ref.as_ref(),
             )?);
@@ -1534,14 +1540,7 @@ fn infer_expected_primary_ci_files(
         )?);
     }
     if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
-        let pages_runner = config
-            .ci
-            .runner
-            .as_deref()
-            .map(ResolvedRunner::literal)
-            .transpose()?
-            .or_else(|| infer_primary_runner(marked, "pages").ok())
-            .unwrap_or_else(|| ResolvedRunner::literal("ubuntu-latest").expect("literal runner"));
+        let pages_runner = audit_pages_runner(marked, &runners.ci)?;
         files.push(ci::pages_file_with_nix_setup(
             platform,
             &pages_runner,
@@ -2159,7 +2158,13 @@ fn infer_pages_options(
         return Ok(None);
     };
     match pages_provider(workflow) {
-        PagesProvider::Github => infer_github_pages_options(workspace_root, workflow).map(Some),
+        PagesProvider::Github => infer_github_pages_options(
+            workspace_root,
+            &workflow.relative_path,
+            &workflow.content,
+            None,
+        )
+        .map(Some),
         PagesProvider::Codeberg => infer_codeberg_pages_options(workflow).map(Some),
         PagesProvider::Conflicting => bail!(
             "{} claims two Pages providers at once: it carries both Codeberg Pages \
@@ -2214,58 +2219,57 @@ fn infer_codeberg_pages_options(workflow: &WorkflowFile) -> Result<ci::CodebergP
 /// states and no `[ci.pages]` declared here; the checkout's own origin is
 /// the only place that fact lives, and it fails closed rather than inventing
 /// one.
-fn infer_github_pages_options(
+pub(crate) fn infer_github_pages_options(
     workspace_root: &Path,
-    workflow: &WorkflowFile,
+    relative_path: &Path,
+    content: &str,
+    explicit_repo: Option<&str>,
 ) -> Result<ci::CodebergPagesOptions> {
-    let repo = origin_owner_repo(workspace_root).with_context(|| {
-        format!(
-            "identifying the GitHub Pages repository for {}",
-            workflow.relative_path.display()
+    let (repo, owner) = if let Some(repo) = explicit_repo {
+        (
+            repo.to_owned(),
+            repo.split_once('/')
+                .map_or_else(String::new, |(owner, _)| owner.to_owned()),
         )
-    })?;
-    let owner = repo
-        .split_once('/')
-        .map(|(owner, _)| owner.to_owned())
-        .context("GitHub Pages origin is not an OWNER/REPO remote")?;
+    } else {
+        let repo = origin_owner_repo(workspace_root).with_context(|| {
+            format!(
+                "identifying the GitHub Pages repository for {}",
+                relative_path.display()
+            )
+        })?;
+        let owner = repo
+            .split_once('/')
+            .map(|(owner, _)| owner.to_owned())
+            .context("GitHub Pages origin is not an OWNER/REPO remote")?;
+        (repo, owner)
+    };
     Ok(ci::CodebergPagesOptions {
         repo,
         owner,
-        canonical_domain: infer_pages_canonical_domain(&workflow.content),
-        site_output: infer_pages_site_output(&workflow.content)
-            .unwrap_or_else(|| ".#site".to_owned()),
+        canonical_domain: infer_pages_canonical_domain(content),
+        site_output: infer_pages_site_output(content).unwrap_or_else(|| ".#site".to_owned()),
         // `github_pages_workflow` authenticates through `id-token: write`,
         // so the secret name is carried, never rendered.
-        token_secret: infer_pages_token_secret(&workflow.content)
+        token_secret: infer_pages_token_secret(content)
             .unwrap_or_else(|| "GITHUB_TOKEN".to_owned()),
-        source_branch: infer_pages_source_branch(&workflow.content)
-            .unwrap_or_else(|| "trunk".to_owned()),
-        deploy_app: infer_pages_deploy_app(&workflow.content)
-            .unwrap_or_else(|| ".#deploy-pages".to_owned()),
+        source_branch: infer_pages_source_branch(content).unwrap_or_else(|| "trunk".to_owned()),
+        deploy_app: infer_pages_deploy_app(content).unwrap_or_else(|| ".#deploy-pages".to_owned()),
         extra_setup: Vec::new(),
     })
 }
 
-/// `OWNER/REPO` as spelled by the checkout's `origin` remote, accepting the
+/// `OWNER/REPO` from the checkout's `origin` remote, accepting the
 /// `https://host/owner/repo`, `git@host:owner/repo`, and `ssh://` shapes.
 fn origin_owner_repo(workspace_root: &Path) -> Result<String> {
     let origin = crate::git::output(workspace_root, &["remote", "get-url", "origin"])
         .context("reading the origin remote")?;
-    let origin = origin.trim();
-    let mut segments = origin.rsplit(['/', ':']);
-    let repo = segments
-        .next()
-        .unwrap_or_default()
-        .strip_suffix(".git")
-        .unwrap_or_default();
-    let owner = segments.next().unwrap_or_default();
-    if owner.is_empty() || repo.is_empty() || owner.contains('@') || owner.contains(':') {
-        bail!(
-            "origin remote {origin:?} does not look like an OWNER/REPO URL; declare \
-             [ci.pages].repo in simit.toml"
-        );
-    }
-    Ok(format!("{owner}/{repo}"))
+    coordinate_from_remote(origin.trim())
+        .and_then(|coordinate| {
+            let (_, repo) = coordinate.split_once('/')?;
+            (repo.split('/').count() == 2).then(|| repo.to_owned())
+        })
+        .context("origin remote does not look like an OWNER/REPO URL; declare [ci.pages].repo")
 }
 
 /// `host/owner/repo` (lowercase host) of the checkout's `origin` remote. The
@@ -2304,6 +2308,31 @@ pub(crate) fn coordinate_from_remote(url: &str) -> Option<String> {
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != ".."))
     .then(|| format!("{host}/{path}"))
+}
+
+pub(crate) fn literal_runner_labels(content: &str) -> Option<Vec<String>> {
+    content.lines().find_map(|line| {
+        let runner = line.trim().strip_prefix("runs-on: ")?;
+        if runner.contains("${{") {
+            return None;
+        }
+        let labels = parse_runs_on_line(runner);
+        (!labels.is_empty()).then_some(labels)
+    })
+}
+
+fn audit_pages_runner(
+    marked: &[WorkflowFile],
+    fallback: &ResolvedRunner,
+) -> Result<ResolvedRunner> {
+    if let Some(labels) = marked
+        .iter()
+        .find(|workflow| workflow_name(&workflow.relative_path) == Some("pages"))
+        .and_then(|workflow| literal_runner_labels(&workflow.content))
+    {
+        return ResolvedRunner::from_labels(labels);
+    }
+    Ok(fallback.clone())
 }
 
 fn infer_primary_runner(marked: &[WorkflowFile], workflow_kind: &str) -> Result<ResolvedRunner> {
@@ -2354,18 +2383,22 @@ fn parse_runs_on_labels(content: &str, occurrence: usize) -> Result<Vec<String>>
         .filter_map(|line| line.trim_start().strip_prefix("runs-on: "))
         .nth(occurrence)
         .context("runs-on not found")?;
+    Ok(parse_runs_on_line(line))
+}
+
+pub(crate) fn parse_runs_on_line(line: &str) -> Vec<String> {
     let line = line.trim();
     if let Some(values) = line
         .strip_prefix('[')
         .and_then(|line| line.strip_suffix(']'))
     {
-        Ok(values
+        values
             .split(',')
             .map(|value| value.trim().trim_matches('"').to_owned())
             .filter(|value| !value.is_empty())
-            .collect())
+            .collect()
     } else {
-        Ok(vec![line.trim_matches('"').to_owned()])
+        vec![line.trim_matches('"').to_owned()]
     }
 }
 
