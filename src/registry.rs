@@ -2159,7 +2159,13 @@ fn infer_pages_options(
         return Ok(None);
     };
     match pages_provider(workflow) {
-        PagesProvider::Github => infer_github_pages_options(workspace_root, workflow).map(Some),
+        PagesProvider::Github => infer_github_pages_options(
+            workspace_root,
+            &workflow.relative_path,
+            &workflow.content,
+            None,
+        )
+        .map(Some),
         PagesProvider::Codeberg => infer_codeberg_pages_options(workflow).map(Some),
         PagesProvider::Conflicting => bail!(
             "{} claims two Pages providers at once: it carries both Codeberg Pages \
@@ -2214,58 +2220,57 @@ fn infer_codeberg_pages_options(workflow: &WorkflowFile) -> Result<ci::CodebergP
 /// states and no `[ci.pages]` declared here; the checkout's own origin is
 /// the only place that fact lives, and it fails closed rather than inventing
 /// one.
-fn infer_github_pages_options(
+pub(crate) fn infer_github_pages_options(
     workspace_root: &Path,
-    workflow: &WorkflowFile,
+    relative_path: &Path,
+    content: &str,
+    explicit_repo: Option<&str>,
 ) -> Result<ci::CodebergPagesOptions> {
-    let repo = origin_owner_repo(workspace_root).with_context(|| {
-        format!(
-            "identifying the GitHub Pages repository for {}",
-            workflow.relative_path.display()
+    let (repo, owner) = if let Some(repo) = explicit_repo {
+        (
+            repo.to_owned(),
+            repo.split_once('/')
+                .map_or_else(String::new, |(owner, _)| owner.to_owned()),
         )
-    })?;
-    let owner = repo
-        .split_once('/')
-        .map(|(owner, _)| owner.to_owned())
-        .context("GitHub Pages origin is not an OWNER/REPO remote")?;
+    } else {
+        let repo = origin_owner_repo(workspace_root).with_context(|| {
+            format!(
+                "identifying the GitHub Pages repository for {}",
+                relative_path.display()
+            )
+        })?;
+        let owner = repo
+            .split_once('/')
+            .map(|(owner, _)| owner.to_owned())
+            .context("GitHub Pages origin is not an OWNER/REPO remote")?;
+        (repo, owner)
+    };
     Ok(ci::CodebergPagesOptions {
         repo,
         owner,
-        canonical_domain: infer_pages_canonical_domain(&workflow.content),
-        site_output: infer_pages_site_output(&workflow.content)
-            .unwrap_or_else(|| ".#site".to_owned()),
+        canonical_domain: infer_pages_canonical_domain(content),
+        site_output: infer_pages_site_output(content).unwrap_or_else(|| ".#site".to_owned()),
         // `github_pages_workflow` authenticates through `id-token: write`,
         // so the secret name is carried, never rendered.
-        token_secret: infer_pages_token_secret(&workflow.content)
+        token_secret: infer_pages_token_secret(content)
             .unwrap_or_else(|| "GITHUB_TOKEN".to_owned()),
-        source_branch: infer_pages_source_branch(&workflow.content)
-            .unwrap_or_else(|| "trunk".to_owned()),
-        deploy_app: infer_pages_deploy_app(&workflow.content)
-            .unwrap_or_else(|| ".#deploy-pages".to_owned()),
+        source_branch: infer_pages_source_branch(content).unwrap_or_else(|| "trunk".to_owned()),
+        deploy_app: infer_pages_deploy_app(content).unwrap_or_else(|| ".#deploy-pages".to_owned()),
         extra_setup: Vec::new(),
     })
 }
 
-/// `OWNER/REPO` as spelled by the checkout's `origin` remote, accepting the
+/// `OWNER/REPO` from the checkout's `origin` remote, accepting the
 /// `https://host/owner/repo`, `git@host:owner/repo`, and `ssh://` shapes.
 fn origin_owner_repo(workspace_root: &Path) -> Result<String> {
     let origin = crate::git::output(workspace_root, &["remote", "get-url", "origin"])
         .context("reading the origin remote")?;
-    let origin = origin.trim();
-    let mut segments = origin.rsplit(['/', ':']);
-    let repo = segments
-        .next()
-        .unwrap_or_default()
-        .strip_suffix(".git")
-        .unwrap_or_default();
-    let owner = segments.next().unwrap_or_default();
-    if owner.is_empty() || repo.is_empty() || owner.contains('@') || owner.contains(':') {
-        bail!(
-            "origin remote {origin:?} does not look like an OWNER/REPO URL; declare \
-             [ci.pages].repo in simit.toml"
-        );
-    }
-    Ok(format!("{owner}/{repo}"))
+    coordinate_from_remote(origin.trim())
+        .and_then(|coordinate| {
+            let (_, repo) = coordinate.split_once('/')?;
+            (repo.split('/').count() == 2).then(|| repo.to_owned())
+        })
+        .context("origin remote does not look like an OWNER/REPO URL; declare [ci.pages].repo")
 }
 
 /// `host/owner/repo` (lowercase host) of the checkout's `origin` remote. The

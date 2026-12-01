@@ -1891,6 +1891,7 @@ fn github_pages_workflow(
     pages: &CodebergPagesOptions,
     nix_setup: Option<&NixSetupActionRef>,
 ) -> String {
+    const ARTIFACT_NAME: &str = "github-pages-${{ github.run_attempt }}";
     let mut workflow = String::new();
     push_generated_workflow_header(&mut workflow);
     workflow.push_str("name: pages\n\n");
@@ -1900,17 +1901,18 @@ fn github_pages_workflow(
     // All refs and event types deploy to the same repository Pages target.
     // Serialize deployments instead of cancelling one already in progress.
     workflow.push_str("concurrency:\n  group: github-pages\n  cancel-in-progress: false\n\n");
-    workflow.push_str("permissions:\n  contents: read\n  pages: write\n  id-token: write\n\n");
-    workflow.push_str("jobs:\n  publish:\n    runs-on: ");
+    workflow.push_str("permissions:\n  contents: read\n\n");
+    workflow.push_str("jobs:\n  build:\n    runs-on: ");
     workflow.push_str(&runs_on(runner));
-    workflow.push_str("\n    environment:\n      name: github-pages\n      url: ${{ steps.deployment.outputs.page_url }}");
+    write!(
+        workflow,
+        "\n    outputs:\n      artifact_name: {ARTIFACT_NAME}"
+    )
+    .expect("write");
     workflow.push_str("\n    env:\n      NIX_CONFIG: \"experimental-features = nix-command flakes\"\n    steps:\n");
     push_checkout_step(&mut workflow, Platform::Github, runner);
     push_install_nix_step(&mut workflow, Platform::Github, nix_setup);
     push_extra_setup_steps(&mut workflow, &pages.extra_setup);
-    workflow.push_str("      - name: Configure GitHub Pages\n        uses: ");
-    workflow.push_str(&github_action_ref("actions/configure-pages", "v6"));
-    workflow.push('\n');
     workflow.push_str("      - name: Build Pages site\n        run: |\n          nix build ");
     workflow.push_str(&shell_word(&pages.site_output));
     workflow.push_str(" --out-link result-pages-site\n");
@@ -1924,13 +1926,25 @@ fn github_pages_workflow(
         "actions/upload-pages-artifact",
         github_action_version(Some(runner), "v5.0.0", "v3"),
     ));
-    workflow.push_str("\n        with:\n          path: result-pages-site\n");
+    write!(
+        workflow,
+        "\n        with:\n          name: {ARTIFACT_NAME}\n          path: result-pages-site\n\n"
+    )
+    .expect("write");
+    workflow.push_str("  deploy:\n    needs: build\n    runs-on: ");
+    workflow.push_str(&runs_on(runner));
+    workflow.push_str("\n    permissions:\n      pages: write\n      id-token: write\n    environment:\n      name: github-pages\n      url: ${{ steps.deployment.outputs.page_url }}\n    steps:\n");
+    workflow.push_str("      - name: Configure GitHub Pages\n        uses: ");
+    workflow.push_str(&github_action_ref("actions/configure-pages", "v6"));
+    workflow.push('\n');
     workflow.push_str("      - name: Deploy GitHub Pages\n        id: deployment\n        uses: ");
     workflow.push_str(&github_action_ref(
         "actions/deploy-pages",
         github_action_version(Some(runner), "v5.0.1", "v4"),
     ));
-    workflow.push('\n');
+    workflow.push_str(
+        "\n        with:\n          artifact_name: ${{ needs.build.outputs.artifact_name }}\n",
+    );
     workflow
 }
 

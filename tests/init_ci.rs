@@ -4135,6 +4135,10 @@ fn github_nix_can_generate_github_pages_workflow() {
             "caniko/plinth",
             "--pages-canonical-domain",
             "plinth.tartanoglu.com",
+            "--pages-site-output",
+            ".#public-site",
+            "--pages-source-branch",
+            "docs",
         ])
         .status()
         .unwrap();
@@ -4146,18 +4150,67 @@ fn github_nix_can_generate_github_pages_workflow() {
     assert_eq!(value["concurrency"]["group"], "github-pages");
     assert_eq!(value["concurrency"]["cancel-in-progress"], false);
     assert!(value["on"]["workflow_dispatch"].is_null());
-    assert_eq!(value["on"]["push"]["branches"][0], "trunk");
+    assert_eq!(value["on"]["push"]["branches"][0], "docs");
     let ci: serde_yaml::Value =
         serde_yaml::from_str(&read(&temp.path().join(".github/workflows/ci.yaml"))).unwrap();
     assert_ne!(ci["concurrency"]["group"], value["concurrency"]["group"]);
     assert_eq!(ci["concurrency"]["cancel-in-progress"], true);
-    assert!(pages.contains("permissions:\n  contents: read\n  pages: write\n  id-token: write"));
-    assert!(pages.contains("uses: actions/checkout@"));
-    assert!(pages.contains("uses: actions/configure-pages@"));
-    assert!(pages.contains("uses: actions/upload-pages-artifact@"));
-    assert!(pages.contains("uses: actions/deploy-pages@"));
-    assert!(pages.contains("environment:\n      name: github-pages\n      url: ${{ steps.deployment.outputs.page_url }}"));
-    assert!(pages.contains("nix build .#site --out-link result-pages-site"));
+    let permissions = value["permissions"].as_mapping().unwrap();
+    assert_eq!(permissions.len(), 1);
+    assert_eq!(value["permissions"]["contents"], "read");
+    let jobs = value["jobs"].as_mapping().unwrap();
+    assert_eq!(jobs.len(), 2);
+    let build = &value["jobs"]["build"];
+    let deploy = &value["jobs"]["deploy"];
+    assert_eq!(build["runs-on"], "ubuntu-latest");
+    assert_eq!(deploy["runs-on"], "ubuntu-latest");
+    assert_eq!(deploy["needs"], "build");
+    assert_eq!(deploy["permissions"].as_mapping().unwrap().len(), 2);
+    assert_eq!(deploy["permissions"]["pages"], "write");
+    assert_eq!(deploy["permissions"]["id-token"], "write");
+    assert_eq!(deploy["environment"]["name"], "github-pages");
+    assert_eq!(
+        deploy["environment"]["url"],
+        "${{ steps.deployment.outputs.page_url }}"
+    );
+    let artifact = "github-pages-${{ github.run_attempt }}";
+    assert_eq!(build["outputs"]["artifact_name"], artifact);
+    let steps = build["steps"].as_sequence().unwrap();
+    assert!(
+        steps[0]["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/checkout@")
+    );
+    let upload = steps.last().unwrap();
+    assert!(
+        upload["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/upload-pages-artifact@")
+    );
+    assert_eq!(upload["with"]["name"], artifact);
+    assert_eq!(upload["with"]["path"], "result-pages-site");
+    let steps = deploy["steps"].as_sequence().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert!(
+        steps[0]["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/configure-pages@")
+    );
+    assert!(
+        steps[1]["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/deploy-pages@")
+    );
+    assert_eq!(steps[1]["id"], "deployment");
+    assert_eq!(
+        steps[1]["with"]["artifact_name"],
+        "${{ needs.build.outputs.artifact_name }}"
+    );
+    assert!(pages.contains("nix build .#public-site --out-link result-pages-site"));
     assert!(!pages.contains("--no-link"));
     assert!(pages.contains("grep -qx plinth.tartanoglu.com result-pages-site/.domains"));
     assert!(!pages.contains("CODEBERG_TOKEN"));
@@ -4165,7 +4218,61 @@ fn github_nix_can_generate_github_pages_workflow() {
     let setup = pages.find("run: echo prepare-pages-cache").unwrap();
     assert!(pages.find("- name: Install Nix").unwrap() < setup);
     assert!(setup < pages.find("- name: Build Pages site").unwrap());
-    let check = simit_with_user_config(temp.path())
+    let check = || {
+        let output = simit_with_user_config(temp.path())
+            .current_dir(temp.path())
+            .args([
+                "init",
+                "ci",
+                "--pages-only",
+                "--platform",
+                "github",
+                "--check",
+                "--diff",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    check();
+
+    // Infer Pages fields from the two jobs even when the primary CI uses a
+    // different runner and the project only declares shared setup.
+    fs::write(
+        temp.path().join("simit.toml"),
+        "[ci]\nextra_setup = [\"echo prepare-pages-cache\"]\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/caniko/plinth",
+        ],
+    ] {
+        let output = Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let ci_path = temp.path().join(".github/workflows/ci.yaml");
+    fs::write(
+        &ci_path,
+        read(&ci_path).replace("runs-on: ubuntu-latest", "runs-on: ubuntu-24.04"),
+    )
+    .unwrap();
+    check();
+
+    // Passing `--pages-repo` explicitly must still preserve inferred branch/site fields.
+    let override_check = simit_with_user_config(temp.path())
         .current_dir(temp.path())
         .args([
             "init",
@@ -4173,15 +4280,18 @@ fn github_nix_can_generate_github_pages_workflow() {
             "--pages-only",
             "--platform",
             "github",
+            "--with-codeberg-pages",
+            "--pages-repo",
+            "caniko/plinth",
             "--check",
             "--diff",
         ])
         .output()
         .unwrap();
     assert!(
-        check.status.success(),
+        override_check.status.success(),
         "{}",
-        String::from_utf8_lossy(&check.stderr)
+        String::from_utf8_lossy(&override_check.stderr)
     );
 }
 

@@ -874,15 +874,35 @@ fn run_pages_only(command: &InitCiCommand) -> Result<()> {
     crate::render::workflow_templates::validate_backend(&cfg.ci, CiProvider::Actions, platform)?;
     let snapshots = workflow_snapshots_for_platform(&workspace_root, platform)?;
     let inference = CiInference::from_workflows(&snapshots)?;
-    let inferred_pages = infer_codeberg_pages_from_workflows(&snapshots)?;
-    let inferred_runner = inference.runner.or_else(|| {
-        snapshots.iter().find_map(|snapshot| {
-            snapshot.content.lines().find_map(|line| {
-                let runner = line.trim().strip_prefix("runs-on: ")?;
-                (!runner.contains("${{")).then(|| runner.trim_matches('"').to_owned())
-            })
+    let pages_workflow = snapshots
+        .iter()
+        .find(|snapshot| workflow_name(&snapshot.relative_path) == Some("pages"));
+    let inferred_pages = if platform == Platform::Github {
+        match pages_workflow {
+            Some(workflow) if cfg.ci.pages.is_none() => {
+                let pages = registry::infer_github_pages_options(
+                    &workspace_root,
+                    &workflow.relative_path,
+                    &workflow.content,
+                    command.pages_repo.as_deref(),
+                )?;
+                Some(codeberg_pages_config(Some(&pages))?)
+            }
+            _ => None,
+        }
+    } else {
+        infer_codeberg_pages_from_workflows(&snapshots)?
+    };
+    let literal_runner = |snapshot: &WorkflowSnapshot| {
+        snapshot.content.lines().find_map(|line| {
+            let runner = line.trim().strip_prefix("runs-on: ")?;
+            (!runner.contains("${{")).then(|| runner.trim_matches('"').to_owned())
         })
-    });
+    };
+    let inferred_runner = pages_workflow
+        .and_then(literal_runner)
+        .or(inference.runner)
+        .or_else(|| snapshots.iter().find_map(literal_runner));
 
     let runner = match platform {
         Platform::Github => command
