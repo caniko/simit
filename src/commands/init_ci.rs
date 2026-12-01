@@ -1394,7 +1394,9 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
     };
     let mut remediation = regeneration_base(command, CiBackend::from_parts(provider, platform)?);
     remediation.push_str(" --runtime nix");
-    if system_runners.is_empty() {
+    if system_runners.is_empty()
+        && (command.runner.is_some() || (platform == Platform::Forgejo && cfg.ci.runner.is_none()))
+    {
         write!(remediation, " --runner {}", shell_word(&runner)).expect("write");
     }
     let message = if system_runners.is_empty() {
@@ -2240,15 +2242,18 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
                 continue;
             }
             let cfg = ProjectConfig::load(workspace_root).unwrap_or_default();
-            let runner = if cfg.ci.nix_system_runners.is_empty() {
-                cfg.ci.runner.or_else(|| {
-                    snapshots.iter().find_map(|snapshot| {
-                        snapshot.content.lines().find_map(|line| {
-                            let runner = line.trim().strip_prefix("runs-on: ")?;
-                            (!runner.contains("${{")).then(|| runner.to_owned())
-                        })
-                    })
-                })
+            let runner = if cfg.ci.nix_system_runners.is_empty() && cfg.ci.runner.is_none() {
+                let primary = snapshots
+                    .iter()
+                    .filter(|snapshot| workflow_name(&snapshot.relative_path) != Some("pages"))
+                    .find_map(literal_runner_from_workflow)
+                    .filter(|labels| labels.len() == 1)
+                    .and_then(|mut labels| labels.pop());
+                match platform {
+                    Platform::Github => primary.filter(|label| label != "ubuntu-latest"),
+                    Platform::Forgejo => primary,
+                    Platform::Gitlab => None,
+                }
             } else {
                 None
             };
@@ -2257,8 +2262,7 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
                 platform.as_str()
             );
             if let Some(runner) = runner {
-                command.push_str(" --runner ");
-                command.push_str(&runner);
+                write!(command, " --runner {}", shell_word(&runner)).expect("write");
             }
             return Ok(Some(command));
         }

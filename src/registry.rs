@@ -1238,9 +1238,10 @@ fn infer_expected_primary_ci_files(
             )?);
         }
         if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
+            let pages_runner = audit_pages_runner(platform, &config, marked, &runner)?;
             files.push(ci::pages_file_with_nix_setup(
                 platform,
-                &runner,
+                &pages_runner,
                 &pages,
                 config.ci.nix_setup_action_ref.as_ref(),
             )?);
@@ -1269,12 +1270,15 @@ fn infer_expected_primary_ci_files(
                     .map(String::as_str)
             })
             .or_else(|| {
-                marked.iter().find_map(|workflow| {
-                    workflow.content.lines().find_map(|line| {
-                        let runner = line.trim().strip_prefix("runs-on: ")?;
-                        (!runner.contains("${{")).then_some(runner)
+                marked
+                    .iter()
+                    .filter(|workflow| workflow_name(&workflow.relative_path) != Some("pages"))
+                    .find_map(|workflow| {
+                        workflow.content.lines().find_map(|line| {
+                            let runner = line.trim().strip_prefix("runs-on: ")?;
+                            (!runner.contains("${{")).then_some(runner)
+                        })
                     })
-                })
             })
             .unwrap_or("ubuntu-latest");
         let runner = ResolvedRunner::literal(runner)?;
@@ -1314,9 +1318,10 @@ fn infer_expected_primary_ci_files(
             &runner,
         )?);
         if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
+            let pages_runner = audit_pages_runner(platform, &config, marked, &runner)?;
             files.push(ci::pages_file_with_nix_setup(
                 platform,
-                &runner,
+                &pages_runner,
                 &pages,
                 config.ci.nix_setup_action_ref.as_ref(),
             )?);
@@ -1534,14 +1539,7 @@ fn infer_expected_primary_ci_files(
         )?);
     }
     if let Some(pages) = config_pages_or_inferred(workspace_root, &config, marked)? {
-        let pages_runner = config
-            .ci
-            .runner
-            .as_deref()
-            .map(ResolvedRunner::literal)
-            .transpose()?
-            .or_else(|| infer_primary_runner(marked, "pages").ok())
-            .unwrap_or_else(|| ResolvedRunner::literal("ubuntu-latest").expect("literal runner"));
+        let pages_runner = audit_pages_runner(platform, &config, marked, &runners.ci)?;
         files.push(ci::pages_file_with_nix_setup(
             platform,
             &pages_runner,
@@ -2309,6 +2307,23 @@ pub(crate) fn coordinate_from_remote(url: &str) -> Option<String> {
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != ".."))
     .then(|| format!("{host}/{path}"))
+}
+
+fn audit_pages_runner(
+    platform: Platform,
+    config: &ProjectConfig,
+    marked: &[WorkflowFile],
+    fallback: &ResolvedRunner,
+) -> Result<ResolvedRunner> {
+    if platform == Platform::Forgejo
+        && let Some(label) = config.ci.runner.as_deref()
+    {
+        return ResolvedRunner::literal(label);
+    }
+    if let Ok(runner) = infer_primary_runner(marked, "pages") {
+        return Ok(runner);
+    }
+    Ok(fallback.clone())
 }
 
 fn infer_primary_runner(marked: &[WorkflowFile], workflow_kind: &str) -> Result<ResolvedRunner> {

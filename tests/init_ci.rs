@@ -4453,6 +4453,86 @@ fn nix_only_github_full_plan_retains_inferred_pages_workflow() {
             .any(|path| path == ".github/workflows/pages.yaml"),
         "pages.yaml must not be classified as obsolete in Nix-only plan: {plan}"
     );
+
+    // Generating the full Nix-only CI must pass `audit_ci` with no false drift
+    // even when primary CI uses `ubuntu-latest` and Pages uses `["self-hosted", "linux"]`.
+    let regen = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github"])
+        .output()
+        .unwrap();
+    assert!(
+        regen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&regen.stderr)
+    );
+    let _ = fs::remove_file(temp.path().join("simit.toml"));
+    assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    assert!(
+        read(&temp.path().join(".github/workflows/ci.yaml")).contains("runs-on: ubuntu-latest")
+    );
+    let audit = simit::registry::audit_ci(temp.path()).unwrap();
+    assert_eq!(
+        audit.status,
+        simit::registry::FeatureStatus::Managed,
+        "unexpected Nix-only audit status: {audit:?}"
+    );
+
+    // Drifting `ci.yaml` must suggest a repair command that omits `--runner`,
+    // and following that repair command must preserve `pages.yaml`'s runner.
+    let ci_path = temp.path().join(".github/workflows/ci.yaml");
+    fs::write(&ci_path, format!("{}\n# drift\n", read(&ci_path))).unwrap();
+    let check_drift = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["init", "ci", "--platform", "github", "--check"])
+        .output()
+        .unwrap();
+    assert!(!check_drift.status.success());
+    let stderr = String::from_utf8_lossy(&check_drift.stderr);
+    assert!(
+        stderr
+            .contains("run `simit init ci --platform github --ci-provider actions --runtime nix`"),
+        "unexpected Nix-only remediation: {stderr}"
+    );
+    assert!(
+        !stderr.contains("--runner"),
+        "remediation must not override inferred Pages runner: {stderr}"
+    );
+    let audit_json = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args(["projects", "audit", "--json", "."])
+        .output()
+        .unwrap();
+    let audit_stdout = String::from_utf8_lossy(&audit_json.stdout);
+    assert!(
+        audit_stdout.contains("simit init ci --platform github --runtime nix")
+            && !audit_stdout.contains("--runner"),
+        "projects audit remediation must not inject --runner: {audit_stdout}"
+    );
+    let repair = simit_with_user_config(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "github",
+            "--ci-provider",
+            "actions",
+            "--runtime",
+            "nix",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        repair.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    assert!(read(&pages_path).contains(r#"runs-on: ["self-hosted", "linux"]"#));
+    assert_eq!(
+        simit::registry::audit_ci(temp.path()).unwrap().status,
+        simit::registry::FeatureStatus::Managed
+    );
 }
 
 #[test]
