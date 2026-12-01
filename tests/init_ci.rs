@@ -3416,17 +3416,37 @@ fn crow_audit_provisions_database_in_its_own_step() {
             .find(|step| step["name"] == "cargo-audit")
             .unwrap();
         let commands = audit["commands"].as_sequence().unwrap();
-        assert_eq!(commands.len(), 1);
-        let raw_command = commands[0].as_str().unwrap();
+        let pinned = runtime == "cargo";
+        assert_eq!(commands.len(), 1 + usize::from(pinned));
+        if pinned {
+            assert!(commands[0].as_str().unwrap().contains("$$(rustup default)"));
+        }
+        let raw_command = commands.last().unwrap().as_str().unwrap();
         assert!(!raw_command.replace("$$", "").contains('$'));
         let command = raw_command.replace("$$", "$");
         assert!(!command.contains("cargo audit "));
+        if runtime == "nix" {
+            assert!(
+                command.contains(
+                    "nix develop -c cargo metadata --format-version=1 --locked >/dev/null"
+                ),
+                "{command}"
+            );
+            assert!(
+                command.contains("nix develop -c cargo metadata --format-version=1 >/dev/null"),
+                "{command}"
+            );
+        }
 
         let bin = root.join("bin");
         fs::create_dir(&bin).unwrap();
         let nix_bin = root.join("nix-bin");
         fs::create_dir(&nix_bin).unwrap();
         for (name, script) in [
+            (
+                "cargo",
+                "#!/bin/sh\n[ -z \"$FAIL_LOCK\" ] || exit 40\nif [ -f Cargo.lock ]; then [ \"$*\" = 'metadata --format-version=1 --locked' ] || exit 50; else [ \"$*\" = 'metadata --format-version=1' ] || exit 50; fi\n",
+            ),
             (
                 "git",
                 "#!/bin/sh\n[ -z \"$FAIL_CLONE\" ] || exit 41\n[ \"$1 $2 $3 $4 $5 $6 $7 $8\" = '-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 clone --depth 1 https://github.com/RustSec/advisory-db.git' ] || exit 42\nmkdir -p \"$9\"\ntouch \"$9/fixture\"\n",
@@ -3449,10 +3469,10 @@ fn crow_audit_provisions_database_in_its_own_step() {
             ),
             (
                 "nix",
-                "#!/bin/sh\n[ \"$1 $2 $3 $4 $5 $6 $7\" = 'shell --extra-experimental-features nix-command flakes nixpkgs#git nixpkgs#cargo-audit nixpkgs#cargo -c' ] || exit 45\nshift 7\nPATH=\"$NIX_BIN:$PATH\"\nexport PATH\nexec \"$@\"\n",
+                "#!/bin/sh\ncase \"$1\" in\n  develop) [ \"$2\" = -c ] && [ \"$3\" = cargo ] || exit 45; shift 2 ;;\n  shell) [ \"$1 $2 $3 $4 $5 $6 $7\" = 'shell --extra-experimental-features nix-command flakes nixpkgs#git nixpkgs#cargo-audit nixpkgs#cargo -c' ] && [ \"$8\" != cargo ] || exit 45; shift 7 ;;\n  *) exit 45 ;;\nesac\nPATH=\"$NIX_BIN:$PATH\"\nexport PATH\nexec \"$@\"\n",
             ),
         ] {
-            let path = if name == "git" && runtime == "nix" {
+            let path = if matches!(name, "git" | "cargo") && runtime == "nix" {
                 nix_bin.join(name)
             } else {
                 bin.join(name)
@@ -3466,6 +3486,7 @@ fn crow_audit_provisions_database_in_its_own_step() {
         for (failure, expected, cargo_home, existing) in [
             ("", 0, false, false),
             ("", 0, true, true),
+            ("FAIL_LOCK", 40, false, true),
             ("FAIL_CLONE", 41, false, true),
             ("FAIL_AUDIT", 44, false, true),
             ("FAIL_DOWNLOAD", 46, false, true),
@@ -3555,7 +3576,8 @@ fn crow_prebuilt_cargo_tools_run_in_their_own_gate_containers() {
         let command = |name: &str| {
             let step = steps.iter().find(|step| step["name"] == name).unwrap();
             let commands = step["commands"].as_sequence().unwrap();
-            let pinned = runtime == "cargo" && matches!(name, "cargo-deny" | "cargo-nextest");
+            let pinned = runtime == "cargo"
+                && matches!(name, "cargo-audit" | "cargo-deny" | "cargo-nextest");
             assert_eq!(commands.len(), 1 + usize::from(pinned), "{name}");
             if pinned {
                 assert!(commands[0].as_str().unwrap().contains("$$(rustup default)"));

@@ -630,6 +630,64 @@ fn release_plz_inline_gate_does_not_narrow_the_regenerated_ci_test_suite() {
 }
 
 #[test]
+fn grouped_qualification_checks_dependencies_before_member_tests() {
+    for (runtime, prefix) in [("cargo", ""), ("nix", "nix develop -c ")] {
+        let nix_checks = if runtime == "nix" {
+            "nix_flake_check = true\nnix_builds = ['.#default']\n"
+        } else {
+            ""
+        };
+        let temp = project(&format!(
+            "[ci]\nworkspace = true\npublish_crates = true\npublish_strategy = 'release-plz'\nall_features = false\nwith_audit = true\nwith_deny = true\nwith_nextest = true\n{nix_checks}"
+        ));
+        let root = temp.path();
+        let manifest = root.join("Cargo.toml");
+        let mut text = fs::read_to_string(&manifest).unwrap();
+        text.push_str("\n[workspace]\nmembers = ['helper']\n");
+        fs::write(manifest, text).unwrap();
+        fs::create_dir_all(root.join("helper/src")).unwrap();
+        fs::write(
+            root.join("helper/Cargo.toml"),
+            "[package]\nname = 'helper'\nversion = '0.1.0'\nedition = '2024'\nlicense = 'MIT'\n",
+        )
+        .unwrap();
+        fs::write(root.join("helper/src/lib.rs"), "").unwrap();
+        fs::write(root.join("flake.nix"), "{}\n").unwrap();
+        let output = common::simit()
+            .current_dir(root)
+            .args(["init", "ci", "--platform", "github", "--runtime", runtime])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = fs::read_to_string(root.join(".github/workflows/release-plz.yaml")).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        let steps = yaml["jobs"]["release-plz-qualify"]["steps"]
+            .as_sequence()
+            .unwrap();
+        let position = |name| {
+            steps
+                .iter()
+                .position(|step| step["name"] == name)
+                .unwrap_or_else(|| panic!("missing {name:?} in {runtime} workflow:\n{text}"))
+        };
+        for gate in ["Audit dependencies", "Deny dependency policy"] {
+            assert!(position(gate) < position("Test"), "{text}");
+            if runtime == "nix" {
+                assert!(position(gate) < position("Check flake"), "{text}");
+                assert!(
+                    position(gate) < position("Qualify declared Nix installables"),
+                    "{text}"
+                );
+            }
+        }
+        for member in ["demo", "helper"] {
+            let doctest = format!("{prefix}cargo test --doc -p {member}");
+            assert!(steps.iter().any(|step| step["run"] == doctest), "{text}");
+        }
+    }
+}
+
+#[test]
 fn workspace_uses_package_tags_and_credential_free_exact_source_checks() {
     let temp = project(
         "[ci]\nworkspace = true\npublish_crates = true\npublish_strategy = \"release-plz\"\n[ci.release_plz]\napp_id_variable = \"RELEASE_APP_ID\"\napp_private_key_secret = \"RELEASE_APP_KEY\"\n",

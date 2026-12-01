@@ -110,7 +110,7 @@ const CARGO_DENY_POLICY_CHECKS: &str = "bans licenses sources";
 // Prefer the complete project formatter, and never mask its failure. Custom
 // formatters compare their actual input/output, including setup-generated files.
 // An external alternate index snapshots content without staging the real index.
-pub(crate) const NIX_FORMAT_COMMAND: &str = r#"sh -c 'formatter_expr="let root = toString ./.; flake = builtins.getFlake (if builtins.pathExists ./.git then \"git+file://\" + root else root); in if flake ? formatter.\${builtins.currentSystem} then flake.formatter.\${builtins.currentSystem} else null"; formatter=$(nix eval --impure --raw --expr "let f = ($formatter_expr); in if f == null then \"\" else f.drvPath") || exit; if [ -n "$formatter" ]; then formatter_program=$(nix eval --impure --raw --expr "let f = ($formatter_expr); in f.meta.mainProgram or (f.pname or (builtins.parseDrvName f.name).name)") || exit; formatter_path=$(nix build --no-link --print-out-paths "$formatter^out") || exit; formatter_exe="$formatter_path/bin/$formatter_program"; if [ ! -x "$formatter_exe" ]; then echo "Declared flake formatter executable is missing: $formatter_exe" >&2; exit 1; fi; if [ "$formatter_program" = treefmt ]; then exec "$formatter_exe" --ci; fi; repository_root=$(git rev-parse --show-toplevel) || exit; index_tree=$(git -C "$repository_root" write-tree) || exit; snapshot_dir=$(mktemp -d "${TMPDIR:-/tmp}/simit-format.XXXXXXXX") || exit; trap "rm -rf -- \"\$snapshot_dir\"" 0; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM; snapshot_dir=$(cd "$snapshot_dir" && pwd -P) || exit; case "$snapshot_dir/" in "$repository_root/"*) echo "Formatter snapshot directory must be outside the repository" >&2; exit 1;; esac; snapshot_worktree() { GIT_INDEX_FILE="$snapshot_dir/index" git -C "$repository_root" read-tree "$index_tree" && GIT_INDEX_FILE="$snapshot_dir/index" git -C "$repository_root" add --all -- . && GIT_INDEX_FILE="$snapshot_dir/index" git -C "$repository_root" write-tree; }; before_tree=$(snapshot_worktree) || exit; "$formatter_exe" || exit; after_tree=$(snapshot_worktree) || exit; current_index=$(git -C "$repository_root" write-tree) || exit; if [ "$before_tree" != "$after_tree" ] || [ "$index_tree" != "$current_index" ]; then echo "Formatter modified repository content or staging" >&2; exit 1; fi; exit 0; fi; if command -v treefmt >/dev/null 2>&1; then exec treefmt --ci; else exec cargo fmt --all -- --check; fi'"#;
+pub(crate) const NIX_FORMAT_COMMAND: &str = r#"sh -c 'formatter_expr="let root = toString ./.; flake = builtins.getFlake (if builtins.pathExists ./.git then \"git+file://\" + root else root); in if flake ? formatter.\${builtins.currentSystem} then flake.formatter.\${builtins.currentSystem} else null"; formatter=$(nix eval --impure --raw --expr "let f = ($formatter_expr); in if f == null then \"\" else f.drvPath") || exit; if [ -n "$formatter" ]; then formatter_program=$(nix eval --impure --raw --expr "let f = ($formatter_expr); in f.meta.mainProgram or (f.pname or (builtins.parseDrvName f.name).name)") || exit; formatter_path=$(nix build --no-link --print-out-paths "$formatter^out") || exit; formatter_exe="$formatter_path/bin/$formatter_program"; if [ ! -x "$formatter_exe" ]; then echo "Declared flake formatter executable is missing: $formatter_exe" >&2; exit 1; fi; if [ "$formatter_program" = treefmt ]; then exec "$formatter_exe" --ci; fi; repository_root=$(git rev-parse --show-toplevel) || exit; index_tree=$(git -C "$repository_root" write-tree) || exit; snapshot_dir=$(mktemp -d "${TMPDIR:-/tmp}/simit-format.XXXXXXXX") || exit; trap "rm -rf -- \"\$snapshot_dir\"" 0; trap "exit 129" HUP; trap "exit 130" INT; trap "exit 143" TERM; snapshot_dir=$(cd "$snapshot_dir" && pwd -P) || exit; case "$snapshot_dir/" in "$repository_root/"*) echo "Formatter snapshot directory must be outside the repository" >&2; exit 1;; esac; snapshot_worktree() { GIT_INDEX_FILE="$snapshot_dir/index" git -C "$repository_root" read-tree "$index_tree" && GIT_INDEX_FILE="$snapshot_dir/index" git -C "$repository_root" add --all -- . && GIT_INDEX_FILE="$snapshot_dir/index" git -C "$repository_root" write-tree; }; before_tree=$(snapshot_worktree) || exit; "$formatter_exe" || exit; after_tree=$(snapshot_worktree) || exit; current_index=$(git -C "$repository_root" write-tree) || exit; if [ "$before_tree" != "$after_tree" ] || [ "$index_tree" != "$current_index" ]; then echo "Formatter modified repository content or staging" >&2; exit 1; fi; exit 0; fi; exec nix develop -c sh -c "if command -v treefmt >/dev/null 2>&1; then exec treefmt --ci; else exec cargo fmt --all -- --check; fi"'"#;
 #[cfg(all(test, unix))]
 mod formatter_tests;
 
@@ -3168,11 +3168,14 @@ fn ci_workflow_single_job(
             push_nix_cargo_cache_steps(&mut workflow, platform, &runners.ci, options, "test");
             push_nix_cargo_bin_path_step(&mut workflow);
             push_extra_setup_steps(&mut workflow, &options.extra_setup);
-            if options.repository_checks && options.check_command.is_none() {
-                write!(
-                    workflow,
-                    "      - name: Format check\n        run: |\n          # Expand formatter variables inside the Nix shell.\n          # shellcheck disable=SC2016\n          nix develop -c {NIX_FORMAT_COMMAND}\n\n"
-                ).expect("write");
+            if options.check_command.is_none() {
+                if options.repository_checks {
+                    write!(
+                        workflow,
+                        "      - name: Format check\n        run: |\n          # shellcheck disable=SC2016\n          {NIX_FORMAT_COMMAND}\n\n"
+                    ).expect("write");
+                }
+                push_quality_ci_steps(&mut workflow, runtime, options);
             }
             match options.om_ci {
                 OmCiMode::Off => {
@@ -3186,7 +3189,6 @@ fn ci_workflow_single_job(
                     if let Some(command) = options.check_command.as_deref() {
                         workflow.push_str(&project_check_step_yaml(runtime, command));
                     } else {
-                        push_quality_ci_steps(&mut workflow, runtime, options);
                         push_optional_ci_steps(&mut workflow, runtime, package, options);
                     }
                     if self_check.enabled {
@@ -3261,8 +3263,8 @@ fn push_cargo_ci_steps(
     if options.repository_checks {
         workflow.push_str(&cargo_format_step(package, options));
     }
-    push_test_steps(workflow, runtime, package, options);
     push_quality_ci_steps(workflow, runtime, options);
+    push_test_steps(workflow, runtime, package, options);
     push_optional_ci_steps(workflow, runtime, package, options);
     if self_check.enabled {
         push_self_check_steps(workflow, platform, runtime, self_check, options);
@@ -3306,11 +3308,15 @@ fn ci_workflow_multi_job(
     struct StepDef<'a> {
         runner: &'a ResolvedRunner,
         yaml: String,
+        is_quality: bool,
+        is_slow: bool,
     }
     struct JobEmit<'a> {
         name: String,
         runner: &'a ResolvedRunner,
         steps: String,
+        has_quality: bool,
+        has_slow: bool,
     }
     let mut workflow = String::new();
     push_generated_workflow_header(&mut workflow);
@@ -3329,23 +3335,36 @@ fn ci_workflow_multi_job(
     workflow.push_str("jobs:\n");
 
     let mut steps: Vec<StepDef> = Vec::new();
+    let slow_flake_check =
+        options.flake_check_command() == Some("nix flake check") || options.om_ci != OmCiMode::Off;
 
     let mut capture = |key: &str, s: &str| {
         let r = runner_for_step(step_runners, runners, key);
+        let is_slow = matches!(
+            key,
+            STEP_CARGO_TEST
+                | STEP_CARGO_CLIPPY
+                | STEP_CARGO_DOC
+                | STEP_CARGO_PACKAGE
+                | STEP_SELF_CHECK
+                | STEP_PROJECT_CHECK
+        ) || (key == STEP_FLAKE_CHECK && slow_flake_check);
         steps.push(StepDef {
             runner: r,
             yaml: s.to_string(),
+            is_quality: key == STEP_QUALITY_TOOLS,
+            is_slow,
         });
     };
 
-    if runtime == Runtime::Nix {
-        let mut checks = String::new();
-        push_nix_check_steps(&mut checks, options);
-        if !checks.is_empty() {
-            capture(STEP_FLAKE_CHECK, &checks);
-        }
-    }
     if let Some(command) = options.check_command.as_deref() {
+        if runtime == Runtime::Nix {
+            let mut checks = String::new();
+            push_nix_check_steps(&mut checks, options);
+            if !checks.is_empty() {
+                capture(STEP_FLAKE_CHECK, &checks);
+            }
+        }
         capture(
             STEP_PROJECT_CHECK,
             &project_check_step_yaml(runtime, command),
@@ -3357,18 +3376,23 @@ fn ci_workflow_multi_job(
         }
     } else if runtime == Runtime::Nix && options.om_ci == OmCiMode::Replace {
         if options.repository_checks {
-            let mut om = String::new();
-            write!(
-                om,
-                "      - name: Format check\n        run: |\n          nix develop -c {NIX_FORMAT_COMMAND}\n\n"
-            ).expect("write");
-            push_om_ci_step(&mut om, options);
-            capture(STEP_FLAKE_CHECK, &om);
+            let fmt = format!(
+                "      - name: Format check\n        run: |\n          # shellcheck disable=SC2016\n          {NIX_FORMAT_COMMAND}\n\n"
+            );
+            capture(STEP_FLAKE_CHECK, &fmt);
         }
         let mut quality = String::new();
         push_quality_ci_steps(&mut quality, runtime, options);
         if !quality.is_empty() {
             capture(STEP_QUALITY_TOOLS, &quality);
+        }
+        let mut checks = String::new();
+        push_nix_check_steps(&mut checks, options);
+        if options.repository_checks {
+            push_om_ci_step(&mut checks, options);
+        }
+        if !checks.is_empty() {
+            capture(STEP_FLAKE_CHECK, &checks);
         }
         let mut optional = String::new();
         push_optional_ci_steps(&mut optional, runtime, package, options);
@@ -3383,29 +3407,33 @@ fn ci_workflow_multi_job(
     } else {
         match runtime {
             Runtime::Nix => {
-                if options.repository_checks && options.om_ci == OmCiMode::Augment {
-                    let mut om = String::new();
-                    push_om_ci_step(&mut om, options);
-                    capture(STEP_FLAKE_CHECK, &om);
-                }
                 if options.repository_checks {
                     capture(
                         STEP_FORMAT,
                         &format!(
-                            "      - name: Format check\n        run: |\n          # Expand formatter variables inside the Nix shell.\n          # shellcheck disable=SC2016\n          nix develop -c {NIX_FORMAT_COMMAND}\n\n"
+                            "      - name: Format check\n        run: |\n          # shellcheck disable=SC2016\n          {NIX_FORMAT_COMMAND}\n\n"
                         ),
                     );
                 }
-
-                let mut test = String::new();
-                push_test_steps(&mut test, runtime, package, options);
-                capture(STEP_CARGO_TEST, &test);
 
                 let mut q = String::new();
                 push_quality_ci_steps(&mut q, runtime, options);
                 if !q.is_empty() {
                     capture(STEP_QUALITY_TOOLS, &q);
                 }
+
+                let mut checks = String::new();
+                push_nix_check_steps(&mut checks, options);
+                if options.repository_checks && options.om_ci == OmCiMode::Augment {
+                    push_om_ci_step(&mut checks, options);
+                }
+                if !checks.is_empty() {
+                    capture(STEP_FLAKE_CHECK, &checks);
+                }
+
+                let mut test = String::new();
+                push_test_steps(&mut test, runtime, package, options);
+                capture(STEP_CARGO_TEST, &test);
 
                 let mut opt = String::new();
                 push_optional_ci_steps(&mut opt, runtime, package, options);
@@ -3442,15 +3470,15 @@ fn ci_workflow_multi_job(
                     capture(STEP_CARGO_FMT, &cargo_format_step(package, options));
                 }
 
-                let mut test = String::new();
-                push_test_steps(&mut test, runtime, package, options);
-                capture(STEP_CARGO_TEST, &test);
-
                 let mut q = String::new();
                 push_quality_ci_steps(&mut q, runtime, options);
                 if !q.is_empty() {
                     capture(STEP_QUALITY_TOOLS, &q);
                 }
+
+                let mut test = String::new();
+                push_test_steps(&mut test, runtime, package, options);
+                capture(STEP_CARGO_TEST, &test);
 
                 let mut opt = String::new();
                 push_optional_ci_steps(&mut opt, runtime, package, options);
@@ -3503,20 +3531,39 @@ fn ci_workflow_multi_job(
                     name,
                     runner: step.runner,
                     steps: String::new(),
+                    has_quality: false,
+                    has_slow: false,
                 });
             }
             jobs[*entry].steps.push_str(&step.yaml);
+            jobs[*entry].has_quality |= step.is_quality;
+            jobs[*entry].has_slow |= step.is_slow;
         }
     }
 
     let first_job_name = jobs.first().map(|j| j.name.clone()).unwrap_or_default();
+    let quality_job_idx = jobs.iter().position(|j| j.has_quality);
+    let gate_first = !quality_job_idx.is_some_and(|q_idx| q_idx > 0 && jobs[0].has_slow);
     for (idx, job) in jobs.iter().enumerate() {
         writeln!(workflow, "  {}:", job.name).expect("write");
         push_member_job_name(&mut workflow, package, options, &job.name);
-        if idx > 0 {
-            push_docs_gate_keys(&mut workflow, platform, &[&first_job_name]);
-        } else {
-            push_docs_gate_keys(&mut workflow, platform, &[]);
+        let mut needs: Vec<&str> = Vec::new();
+        if platform == Platform::Github && idx > 0 && gate_first {
+            needs.push(&first_job_name);
+        }
+        if let Some(q_idx) = quality_job_idx
+            && idx != q_idx
+            && job.has_slow
+        {
+            let q_name = jobs[q_idx].name.as_str();
+            if !needs.contains(&q_name) {
+                needs.push(q_name);
+            }
+        }
+        if platform == Platform::Github {
+            push_docs_gate_keys(&mut workflow, platform, &needs);
+        } else if !needs.is_empty() {
+            writeln!(workflow, "    needs: [{}]", needs.join(", ")).expect("write");
         }
         workflow.push_str("    runs-on: ");
         workflow.push_str(&runs_on(job.runner));
@@ -5986,7 +6033,6 @@ fn push_nix_ci_legacy_steps(
         return;
     }
     push_test_steps(workflow, Runtime::Nix, package, options);
-    push_quality_ci_steps(workflow, Runtime::Nix, options);
     push_optional_ci_steps(workflow, Runtime::Nix, package, options);
     if self_check.enabled {
         push_self_check_steps(workflow, platform, Runtime::Nix, self_check, options);
@@ -6563,11 +6609,17 @@ fn push_audit_database_step(workflow: &mut String) {
 }
 
 fn push_audit_step(workflow: &mut String, runtime: Runtime) {
+    let prefix = command_prefix(runtime);
     workflow.push_str("      - name: Audit dependencies\n");
     workflow.push_str("        run: |\n");
+    writeln!(
+        workflow,
+        "          if [ -f Cargo.lock ]; then {prefix}cargo metadata --format-version=1 --locked >/dev/null; else {prefix}cargo metadata --format-version=1 >/dev/null; fi"
+    )
+    .expect("write");
     workflow.push_str("          db=\"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\n");
     workflow.push_str("          ");
-    workflow.push_str(command_prefix(runtime));
+    workflow.push_str(prefix);
     workflow.push_str(match runtime {
         Runtime::Cargo => "cargo-audit audit --db \"$db\" --no-fetch --stale\n\n",
         Runtime::Nix => "cargo audit --db \"$db\" --no-fetch --stale\n\n",
@@ -6642,11 +6694,12 @@ pub(crate) fn release_plz_checks(
     if runtime == Runtime::Nix {
         write!(
             workflow,
-            "      - name: Format check\n        run: |\n          # Expand formatter variables inside the Nix shell.\n          # shellcheck disable=SC2016\n          nix develop -c {NIX_FORMAT_COMMAND}\n\n"
+            "      - name: Format check\n        run: |\n          # shellcheck disable=SC2016\n          {NIX_FORMAT_COMMAND}\n\n"
         ).expect("write");
     } else if let Some(package) = packages.first() {
         workflow.push_str(&cargo_format_step(package, options));
     }
+    push_quality_ci_steps(workflow, runtime, options);
     if needs_nix {
         if options.independent_lanes {
             push_flake_wiring_check_step(workflow, options);
@@ -6688,7 +6741,6 @@ pub(crate) fn release_plz_checks(
             push_optional_ci_steps(workflow, runtime, package, &options);
         }
     }
-    push_quality_ci_steps(workflow, runtime, options);
     for gate in &options.required_gates {
         write!(
             workflow,

@@ -26,7 +26,7 @@ fn declared_formatter_failures_never_fall_back_to_cargo_or_ambient_treefmt() {
     fs::write(root.join("nix/treefmt.nix"), "{}").unwrap();
     executable(
         &bin.join("nix"),
-        "#!/bin/sh\ncase $1 in eval) test \"$MODE\" != eval-failed || exit 7; if [ \"$MODE\" != missing ]; then case \"$*\" in *f.drvPath*) echo /fixture.drv;; *) echo treefmt;; esac; fi;; build) echo \"$WRAPPER\";; esac\n",
+        "#!/bin/sh\ncase $1 in eval) test \"$MODE\" != eval-failed || exit 7; if [ \"$MODE\" != missing ]; then case \"$*\" in *f.drvPath*) echo /fixture.drv;; *) echo treefmt;; esac; fi;; build) echo \"$WRAPPER\";; develop) echo nix-develop; shift 2; exec \"$@\";; *) exit 98;; esac\n",
     );
     executable(&bin.join("cargo"), "#!/bin/sh\necho cargo-fallback\n");
     executable(&bin.join("treefmt"), "#!/bin/sh\necho ambient-treefmt\n");
@@ -62,9 +62,9 @@ fn declared_formatter_failures_never_fall_back_to_cargo_or_ambient_treefmt() {
     // successful evaluation with no formatter permits the legacy fallback.
     let output = run("missing");
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"ambient-treefmt\n");
+    assert_eq!(output.stdout, b"nix-develop\nambient-treefmt\n");
     fs::remove_file(bin.join("treefmt")).unwrap();
     let output = run("missing");
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"cargo-fallback\n");
+    assert_eq!(output.stdout, b"nix-develop\ncargo-fallback\n");
 }
