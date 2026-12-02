@@ -175,9 +175,9 @@ pub fn local_gate_script(files: &[GeneratedFile], ci: &CiConfig) -> Result<Gener
     for (_, _, command) in &steps {
         *workflows_per_command.entry(command).or_default() += 1;
     }
-    let default_keep_going = u8::from(ci.single_pass);
-    let mut script = format!(
-        "#!/usr/bin/env bash\n{GENERATED_WORKFLOW_MARKER}\n\
+    let mut script = if ci.single_pass {
+        format!(
+            "#!/usr/bin/env bash\n{GENERATED_WORKFLOW_MARKER}\n\
 # Runs the generated CI checks locally, in CI order. Each step runs like a\n\
 # hosted CI step (bash -eo pipefail) without the runner's job env.\n\
 #   bash {LOCAL_GATE_PATH} --list              list steps\n\
@@ -187,7 +187,7 @@ pub fn local_gate_script(files: &[GeneratedFile], ci: &CiConfig) -> Result<Gener
 set -euo pipefail\n\
 cd \"$(dirname \"$0\")/..\"\n\
 list=0\n\
-keep_going={default_keep_going}\n\
+keep_going=1\n\
 for arg in \"$@\"; do\n\
   case \"$arg\" in\n\
     --list) list=1 ;;\n\
@@ -209,7 +209,28 @@ step() {{\n\
     if [ \"$keep_going\" = 0 ]; then exit 1; fi\n\
   fi\n\
 }}\n\n"
-    );
+        )
+    } else {
+        format!(
+            "#!/usr/bin/env bash\n{GENERATED_WORKFLOW_MARKER}\n\
+# Runs the generated CI checks locally, in CI order. Each step runs like a\n\
+# hosted CI step (bash -eo pipefail) without the runner's job env.\n\
+#   bash {LOCAL_GATE_PATH} --list              list steps\n\
+#   SIMIT_LOCAL_ONLY='<regex>' bash {LOCAL_GATE_PATH}  run matching steps only\n\
+set -euo pipefail\n\
+cd \"$(dirname \"$0\")/..\"\n\
+list=0\n\
+[ \"${{1:-}}\" = --list ] && list=1\n\
+index=0\n\
+step() {{\n\
+  index=$((index + 1))\n\
+  if [ \"$list\" = 1 ]; then printf '%3d  %s\\n' \"$index\" \"$1\"; return; fi\n\
+  if [ -n \"${{SIMIT_LOCAL_ONLY:-}}\" ] && ! [[ $1 =~ $SIMIT_LOCAL_ONLY ]]; then return; fi\n\
+  printf '\\n==> [%d] %s\\n' \"$index\" \"$1\"\n\
+  bash -eo pipefail -c \"$2\" || {{ printf 'FAILED: %s\\n' \"$1\" >&2; exit 1; }}\n\
+}}\n\n"
+        )
+    };
     let mut seen = std::collections::BTreeSet::new();
     for (label, name, command) in &steps {
         if !seen.insert(command.as_str()) {
@@ -261,13 +282,15 @@ step() {{\n\
         )
         .expect("write");
     }
-    script.push_str(
-        "\nif [ \"${#failed_steps[@]}\" -gt 0 ]; then\n\
+    if ci.single_pass {
+        script.push_str(
+            "\nif [ \"${#failed_steps[@]}\" -gt 0 ]; then\n\
   printf '\\n=== Local CI Summary: %d step(s) failed ===\\n' \"${#failed_steps[@]}\" >&2\n\
   for name in \"${failed_steps[@]}\"; do printf '  - %s\\n' \"$name\" >&2; done\n\
   exit 1\n\
 fi\n",
-    );
+        );
+    }
     Ok(GeneratedFile {
         // ponytail: written without the executable bit (run via `bash`), and
         // the registry's ci=drift scan only covers workflow dirs; disabling
