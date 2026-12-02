@@ -410,3 +410,170 @@ fn cli_adapters_ingest_nix_group_harbor_ci_and_harbor_db_rehearsal_receipts() {
         f.check_id == "harbor-db/rehearsal" && f.subject.contains("probe:invalid_indexes")
     }));
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_run_executes_independent_checks_without_masking_and_records_blocked_by() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let rev = "dddddddddddddddddddddddddddddddddddddddd";
+    let manifest_path = scratch.path().join("manifest.json");
+    let commands_path = scratch.path().join("commands.json");
+    let out_dir = scratch.path().join("run-out");
+    let json_out = scratch.path().join("report.json");
+    let md_out = scratch.path().join("report.md");
+
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&json!({
+            "schema": "simit.ci-manifest.v1",
+            "run": {
+                "revision": rev,
+                "run_id": "local-42",
+                "attempt": 1,
+                "event": "local",
+                "profile": "local"
+            },
+            "checks": [
+                {
+                    "id": "rust/compile",
+                    "lane": "rust",
+                    "required": true,
+                    "applicability": { "state": "applicable" },
+                    "execution_profile": { "runtime": "cargo", "runner": "local", "timeout_seconds": 30, "max_jobs": 2, "cores": 2 },
+                    "receipt_path": "receipts/rust-compile.receipt.json"
+                },
+                {
+                    "id": "rust/tests",
+                    "lane": "rust",
+                    "required": true,
+                    "applicability": { "state": "applicable" },
+                    "prerequisites": ["rust/compile"],
+                    "execution_profile": { "runtime": "cargo", "runner": "local", "timeout_seconds": 30 },
+                    "receipt_path": "receipts/rust-tests.receipt.json"
+                },
+                {
+                    "id": "harbor-db/audit",
+                    "lane": "harbor-db",
+                    "required": true,
+                    "applicability": { "state": "applicable" },
+                    "execution_profile": { "runtime": "harbor-db", "runner": "local", "timeout_seconds": 30 },
+                    "receipt_path": "receipts/harbor-db-audit.receipt.json"
+                },
+                {
+                    "id": "rust/fmt",
+                    "lane": "rust",
+                    "required": true,
+                    "applicability": { "state": "applicable" },
+                    "execution_profile": { "runtime": "cargo", "runner": "local", "timeout_seconds": 30 },
+                    "receipt_path": "receipts/rust-fmt.receipt.json"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `rust/compile` fails (exit 7), `rust/tests` depends on it (must NOT run, must be blocked),
+    // `harbor-db/audit` is independent and fails (exit 3), `rust/fmt` is independent and passes
+    // while proving CARGO_BUILD_JOBS budget propagation.
+    let marker_should_not_run = scratch.path().join("tests-ran-marker");
+    fs::write(
+        &commands_path,
+        serde_json::to_string_pretty(&json!({
+            "schema": "simit.ci-commands.v1",
+            "commands": {
+                "rust/compile": {
+                    "argv": ["sh", "-c", "test \"$CARGO_BUILD_JOBS\" = 2 && echo compile broke >&2 && exit 7"]
+                },
+                "rust/tests": {
+                    "argv": ["sh", "-c", format!("touch '{}' && exit 0", marker_should_not_run.display())]
+                },
+                "harbor-db/audit": {
+                    "argv": ["sh", "-c", "echo baseline mismatch >&2 && exit 3"]
+                },
+                "rust/fmt": {
+                    "argv": ["sh", "-c", "exit 0"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(simit_bin())
+        .current_dir(scratch.path())
+        .args([
+            "ci",
+            "run",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--commands",
+            commands_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--json-out",
+            json_out.to_str().unwrap(),
+            "--markdown-out",
+            md_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run simit ci run");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        !marker_should_not_run.exists(),
+        "blocked dependent check rust/tests must not execute when rust/compile failed"
+    );
+
+    let report: ReconciledReport =
+        serde_json::from_str(&fs::read_to_string(&json_out).expect("read json"))
+            .expect("decode report");
+    assert_eq!(report.verdict, QualificationVerdict::Incomplete);
+    assert_eq!(
+        report
+            .accounting
+            .iter()
+            .find(|r| r.check_id == "rust/compile")
+            .unwrap()
+            .disposition,
+        Disposition::Failed
+    );
+    let tests_row = report
+        .accounting
+        .iter()
+        .find(|r| r.check_id == "rust/tests")
+        .unwrap();
+    assert_eq!(tests_row.disposition, Disposition::Blocked);
+    assert_eq!(tests_row.blocked_by, vec!["rust/compile"]);
+    assert_eq!(
+        report
+            .accounting
+            .iter()
+            .find(|r| r.check_id == "harbor-db/audit")
+            .unwrap()
+            .disposition,
+        Disposition::Failed
+    );
+    assert_eq!(
+        report
+            .accounting
+            .iter()
+            .find(|r| r.check_id == "rust/fmt")
+            .unwrap()
+            .disposition,
+        Disposition::Passed
+    );
+    // Both independent failures produced fallback findings (neither masked the other).
+    assert!(
+        report
+            .raw_findings
+            .iter()
+            .any(|f| f.check_id == "rust/compile")
+    );
+    assert!(
+        report
+            .raw_findings
+            .iter()
+            .any(|f| f.check_id == "harbor-db/audit")
+    );
+}

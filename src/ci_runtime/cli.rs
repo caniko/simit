@@ -20,6 +20,8 @@ pub enum Command {
     Usage(crate::ci_usage::cli::UsageArgs),
     /// Reconcile expected-check manifest, execution receipts, findings, and native CI outcomes.
     Report(Box<super::report_runner::ReportArgs>),
+    /// Execute manifest checks non-bailing with prerequisite tracking and fail-closed reporting.
+    Run(Box<super::report_exec::RunArgs>),
 }
 
 /// Source-enrolled custody capture inputs.
@@ -450,6 +452,7 @@ pub fn run(command: Command) -> Result<()> {
         }
         Command::Usage(args) => crate::ci_usage::run(args),
         Command::Report(args) => super::report_runner::run(&args),
+        Command::Run(args) => super::report_exec::run(&args),
     }
 }
 
