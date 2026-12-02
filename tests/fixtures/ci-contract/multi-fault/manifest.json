@@ -1,0 +1,154 @@
+{
+  "schema": "simit.ci-manifest.v1",
+  "run": {
+    "revision": "a1b2c3d400001111222233334444555566667777",
+    "run_id": "run-2002",
+    "attempt": 1,
+    "event": "pull_request",
+    "profile": "pr-default"
+  },
+  "checks": [
+    {
+      "id": "rust/clippy",
+      "lane": "format-lint",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "cargo",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 600,
+        "max_jobs": 2,
+        "cores": 4,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/format-lint/rust-clippy/attempt-1.receipt.json"
+    },
+    {
+      "id": "rust/unit-compile",
+      "lane": "unit-tests",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "cargo",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 600,
+        "max_jobs": 2,
+        "cores": 4,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/unit-tests/rust-unit-compile/attempt-1.receipt.json"
+    },
+    {
+      "id": "rust/unit-tests",
+      "lane": "unit-tests",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "prerequisites": [
+        "rust/unit-compile"
+      ],
+      "execution_profile": {
+        "runtime": "cargo",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 900,
+        "max_jobs": 2,
+        "cores": 4,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/unit-tests/rust-unit-tests/attempt-1.receipt.json"
+    },
+    {
+      "id": "nix/module-eval",
+      "lane": "deploy-preflight",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "nix",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 300,
+        "max_jobs": 1,
+        "cores": 2,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/deploy-preflight/nix-module-eval/attempt-1.receipt.json"
+    },
+    {
+      "id": "harbor-db/baseline-immutability",
+      "lane": "harbor-db",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "harbor-db",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 120,
+        "max_jobs": 1,
+        "cores": 2,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/harbor-db/baseline-immutability/attempt-1.receipt.json"
+    },
+    {
+      "id": "harbor-db/upgrade-compat",
+      "lane": "harbor-db",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "harbor-db",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 600,
+        "max_jobs": 1,
+        "cores": 2,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/harbor-db/upgrade-compat/attempt-1.receipt.json"
+    },
+    {
+      "id": "harbor-db/privilege-drift",
+      "lane": "harbor-db",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "harbor-db",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 600,
+        "max_jobs": 1,
+        "cores": 2,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/harbor-db/privilege-drift/attempt-1.receipt.json"
+    },
+    {
+      "id": "harbor-db/schema-parity",
+      "lane": "harbor-db",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "prerequisites": [
+        "harbor-db/upgrade-compat"
+      ],
+      "execution_profile": {
+        "runtime": "harbor-db",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 300,
+        "max_jobs": 1,
+        "cores": 2,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/harbor-db/schema-parity/attempt-1.receipt.json"
+    }
+  ]
+}

@@ -48,6 +48,7 @@ include = [
   "/CHANGELOG.md",
   "/LICENSE",
   "/README.md",
+  "/schemas/**",
   "/src/**/*.rs",
   "/src/monorepo/native_release.py",
   "/src/monorepo/nix_diagnostics.sh",

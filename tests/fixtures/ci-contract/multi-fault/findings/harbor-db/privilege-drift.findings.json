@@ -1,0 +1,43 @@
+{
+  "schema": "simit.ci-findings.v1",
+  "check_id": "harbor-db/privilege-drift",
+  "revision": "a1b2c3d400001111222233334444555566667777",
+  "run_id": "run-2002",
+  "attempt": 1,
+  "producer": {
+    "name": "harbor-db",
+    "version": "0.1.0"
+  },
+  "findings": [
+    {
+      "id": "DEFECT-DB-GRANT",
+      "check_id": "harbor-db/privilege-drift",
+      "fingerprint": "database/grants:public.pack_grant_audit:raven_runtime:DELETE",
+      "category": "database/grants",
+      "rule": "harbor-db.effective-table-privilege",
+      "severity": "error",
+      "subject": "public.pack_grant_audit",
+      "what_broke": "Role `raven_runtime` has disallowed effective privilege `DELETE` on `public.pack_grant_audit`.",
+      "raw_evidence": {
+        "excerpt": "has_table_privilege('raven_runtime','public.pack_grant_audit','DELETE')=true; acl_source=pg_class.relacl(grantee=raven_runtime,grantor=operator,privilege=DELETE)",
+        "log_ref": "logs/harbor-db/privilege-drift.log",
+        "exit_code": 1
+      },
+      "diagnosis": {
+        "status": "confirmed",
+        "summary": "Direct table ACL entry on `public.pack_grant_audit` grants `DELETE` to `raven_runtime` from grantor `operator`, violating the declared append-only table policy.",
+        "provenance": [
+          "catalog:pg_class.relacl:public.pack_grant_audit:grantee=raven_runtime,grantor=operator,priv=DELETE"
+        ]
+      },
+      "suggested_action": {
+        "kind": "deterministic",
+        "summary": "Revoke the direct DELETE grant on `public.pack_grant_audit` from `raven_runtime` in the post-migration grant reconciliation operation.",
+        "command": "REVOKE DELETE ON TABLE public.pack_grant_audit FROM raven_runtime;"
+      },
+      "related_fingerprints": [
+        "database/upgrade:23502:migrations/0258_feature_kind.sql"
+      ]
+    }
+  ]
+}

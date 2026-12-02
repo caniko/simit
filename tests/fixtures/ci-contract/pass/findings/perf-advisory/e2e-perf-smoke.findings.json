@@ -1,0 +1,40 @@
+{
+  "schema": "simit.ci-findings.v1",
+  "check_id": "e2e/perf-smoke",
+  "revision": "dc7c34ce11112222333344445555666677778888",
+  "run_id": "run-1001",
+  "attempt": 1,
+  "producer": {
+    "name": "pink-raven-ci",
+    "version": "0.1.0"
+  },
+  "findings": [
+    {
+      "id": "PERF-001",
+      "check_id": "e2e/perf-smoke",
+      "fingerprint": "perf/page-load:dashboard:p95-budget",
+      "category": "perf/page-load",
+      "rule": "route-budget-ms",
+      "severity": "warning",
+      "subject": "route:/dashboard",
+      "what_broke": "Advisory page-load smoke observed p95=920ms on /dashboard (budget 800ms).",
+      "raw_evidence": {
+        "excerpt": "route=/dashboard p95_ms=920 budget_ms=800",
+        "log_ref": "logs/perf-advisory/e2e-perf-smoke.log",
+        "exit_code": 1
+      },
+      "diagnosis": {
+        "status": "unknown",
+        "summary": "Latency exceeded advisory budget; runner load or query regression not yet isolated.",
+        "provenance": [
+          "logs/perf-advisory/e2e-perf-smoke.log"
+        ]
+      },
+      "suggested_action": {
+        "kind": "investigate",
+        "summary": "Compare trace timings against an isolated local perf run before treating as a regression.",
+        "command": "nix develop -c cargo run --locked -p pink-raven-ci -- test perf"
+      }
+    }
+  ]
+}

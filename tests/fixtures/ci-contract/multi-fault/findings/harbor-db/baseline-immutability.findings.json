@@ -1,0 +1,43 @@
+{
+  "schema": "simit.ci-findings.v1",
+  "check_id": "harbor-db/baseline-immutability",
+  "revision": "a1b2c3d400001111222233334444555566667777",
+  "run_id": "run-2002",
+  "attempt": 1,
+  "producer": {
+    "name": "harbor-db",
+    "version": "0.1.0"
+  },
+  "findings": [
+    {
+      "id": "DEFECT-DB-IMMUT",
+      "check_id": "harbor-db/baseline-immutability",
+      "fingerprint": "database/migration-immutability:0073_archival_unit_reference_uidx.sql",
+      "category": "database/migration-immutability",
+      "rule": "harbor-db.baseline-sha384-mismatch",
+      "severity": "error",
+      "subject": "migrations/0073_archival_unit_reference_uidx.sql",
+      "location": {
+        "path": "migrations/0073_archival_unit_reference_uidx.sql"
+      },
+      "what_broke": "Historical migration `0073_archival_unit_reference_uidx.sql` SHA-384 differs from trusted baseline revision.",
+      "raw_evidence": {
+        "excerpt": "expected=e4825b... actual=91ff02... (trusted_baseline_rev=dc7c34ce...)",
+        "log_ref": "logs/harbor-db/baseline-immutability.log",
+        "exit_code": 1
+      },
+      "diagnosis": {
+        "status": "confirmed",
+        "summary": "File bytes of a previously released migration were modified, which will fail SQLx checksum validation against deployed databases.",
+        "provenance": [
+          "trusted-baseline:migrations/baseline.sha384:0073",
+          "sha384:expected=e4825b...,actual=91ff02..."
+        ]
+      },
+      "suggested_action": {
+        "kind": "deterministic",
+        "summary": "Restore `migrations/0073_archival_unit_reference_uidx.sql` to its released bytes and express the change as a new forward migration."
+      }
+    }
+  ]
+}

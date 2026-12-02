@@ -1,0 +1,16 @@
+{
+  "schema": "simit.ci-receipt.v1",
+  "check_id": "e2e/perf-smoke",
+  "revision": "dc7c34ce11112222333344445555666677778888",
+  "run_id": "run-1001",
+  "attempt": 1,
+  "disposition": "failed",
+  "exit_code": 1,
+  "duration_ms": 48200,
+  "log_ref": "logs/perf-advisory/e2e-perf-smoke.log",
+  "findings_ref": "findings/perf-advisory/e2e-perf-smoke.findings.json",
+  "producer": {
+    "name": "pink-raven-ci",
+    "version": "0.1.0"
+  }
+}
