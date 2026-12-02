@@ -3242,9 +3242,6 @@ fn ci_workflow_single_job(
     }
 
     push_sccache_stats_step(&mut workflow, platform, runtime);
-    if options.single_pass && platform == Platform::Github {
-        push_single_pass_report_job(&mut workflow, &["test"], &runners.ci);
-    }
     push_required_gate_jobs(
         &mut workflow,
         platform,
@@ -3254,6 +3251,16 @@ fn ci_workflow_single_job(
         options,
         true,
     );
+    if options.single_pass && platform == Platform::Github {
+        let mut lanes: Vec<String> = vec!["test".to_owned()];
+        if options.repository_checks {
+            for gate in &options.required_gates {
+                lanes.push(format!("gate-{}", sanitize_gate_id(&gate.id)));
+            }
+        }
+        let lane_refs: Vec<&str> = lanes.iter().map(String::as_str).collect();
+        push_single_pass_report_job(&mut workflow, &lane_refs, &runners.ci);
+    }
     trim_trailing_blank_lines(&mut workflow);
     push_docs_gate_job(
         &mut workflow,
@@ -3633,11 +3640,6 @@ fn ci_workflow_multi_job(
         push_sccache_stats_step(&mut workflow, platform, runtime);
     }
 
-    if options.single_pass && platform == Platform::Github && !jobs.is_empty() {
-        let lane_names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
-        push_single_pass_report_job(&mut workflow, &lane_names, &runners.ci);
-    }
-
     push_required_gate_jobs(
         &mut workflow,
         platform,
@@ -3647,6 +3649,16 @@ fn ci_workflow_multi_job(
         options,
         true,
     );
+    if options.single_pass && platform == Platform::Github && !jobs.is_empty() {
+        let mut lanes: Vec<String> = jobs.iter().map(|j| j.name.clone()).collect();
+        if options.repository_checks {
+            for gate in &options.required_gates {
+                lanes.push(format!("gate-{}", sanitize_gate_id(&gate.id)));
+            }
+        }
+        let lane_refs: Vec<&str> = lanes.iter().map(String::as_str).collect();
+        push_single_pass_report_job(&mut workflow, &lane_refs, &runners.ci);
+    }
     trim_trailing_blank_lines(&mut workflow);
     push_docs_gate_job(
         &mut workflow,

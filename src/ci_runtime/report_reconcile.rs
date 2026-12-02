@@ -55,11 +55,17 @@ pub fn reconcile(input: &ReconcileInput) -> Result<ReconciledReport> {
         .iter()
         .map(|c| (c.receipt_path.as_str(), c.id.as_str()))
         .collect();
-    let native_by_lane: BTreeMap<&str, &NativeJobOutcome> = input
-        .native_jobs
-        .iter()
-        .map(|job| (job.lane.as_str(), job))
-        .collect();
+    let mut native_by_lane: BTreeMap<&str, &NativeJobOutcome> = BTreeMap::new();
+    let mut duplicate_native_lanes: BTreeSet<&str> = BTreeSet::new();
+    for job in &input.native_jobs {
+        if let Some(prev) = native_by_lane.insert(job.lane.as_str(), job) {
+            duplicate_native_lanes.insert(job.lane.as_str());
+            // Keep the more severe / non-passing outcome conservatively.
+            if prev.status != NativeJobStatus::Passed || !prev.artifact_uploaded {
+                native_by_lane.insert(job.lane.as_str(), prev);
+            }
+        }
+    }
 
     let mut parsed_receipts: BTreeMap<String, Vec<(String, ExecutionReceipt)>> = BTreeMap::new();
     let mut receipt_errors_by_check: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
@@ -281,7 +287,24 @@ pub fn reconcile(input: &ReconcileInput) -> Result<ReconciledReport> {
         }
     }
 
-    // Preserve any stray parse/validation errors not attributable to a manifest check.
+    // Reject duplicate native-job outcomes for the same lane (fail-closed).
+    for lane in duplicate_native_lanes {
+        required_incomplete = true;
+        raw_findings.push(reporting_finding(
+            &format!("ci-report/native-lane/{lane}"),
+            "duplicate-native-job",
+            Severity::Error,
+            format!("Duplicate native CI job outcomes supplied for lane `{lane}`"),
+            format!("lane={lane} appeared more than once in native_jobs input"),
+            "Conflicting or duplicate native job entries make lane status ambiguous; fail-closed reporting rejects duplicate lane records.",
+            vec![format!("lane={lane}")],
+            ActionKind::Investigate,
+            "Ensure each CI lane appears at most once in the native-jobs input.",
+        ));
+    }
+
+    // Preserve any stray parse/validation errors and valid findings for checks
+    // outside the manifest without allowing them to fulfill declared checks.
     for (_, errs) in receipt_errors_by_check {
         required_incomplete = true;
         raw_findings.extend(errs);
@@ -289,6 +312,9 @@ pub fn reconcile(input: &ReconcileInput) -> Result<ReconciledReport> {
     for (_, errs) in findings_errors_by_check {
         required_incomplete = true;
         raw_findings.extend(errs);
+    }
+    for (_, extra) in findings_by_check {
+        raw_findings.extend(extra);
     }
     raw_findings.extend(unmanifested_findings);
 

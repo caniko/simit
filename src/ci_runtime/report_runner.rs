@@ -142,6 +142,15 @@ pub fn run(args: &ReportArgs) -> Result<()> {
             }
         }
         Err(error) => {
+            if let Some(path) = &args.json_out {
+                let fallback_report = build_preflight_fallback_report(&args.manifest, &error);
+                if let Ok(mut json) = serde_json::to_string_pretty(&fallback_report) {
+                    json.push('\n');
+                    let _ = write_atomic(path, json.as_bytes());
+                } else {
+                    let _ = fs::remove_file(path);
+                }
+            }
             let fallback = render_fallback_markdown(&args.manifest, &error);
             if let Some(path) = &args.markdown_out {
                 let _ = write_atomic(path, fallback.as_bytes());
@@ -730,6 +739,59 @@ fn append_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("opening {} for append", path.display()))?;
     std::io::Write::write_all(&mut file, bytes)?;
     Ok(())
+}
+
+fn build_preflight_fallback_report(manifest: &Path, error: &anyhow::Error) -> ReconciledReport {
+    use super::report_contract::{
+        Diagnosis, Evidence, Finding, REPORT_SCHEMA, RunIdentity, Severity, SuggestedAction,
+    };
+    ReconciledReport {
+        schema: REPORT_SCHEMA.to_owned(),
+        run: RunIdentity {
+            revision: "0000000000000000000000000000000000000000".to_owned(),
+            base_revision: None,
+            run_id: "preflight-failure".to_owned(),
+            attempt: 0,
+            event: "unknown".to_owned(),
+            profile: "unknown".to_owned(),
+        },
+        verdict: QualificationVerdict::Incomplete,
+        gate_exit_code: QualificationVerdict::Incomplete.gate_exit_code(),
+        accounting: Vec::new(),
+        raw_findings: vec![Finding {
+            id: None,
+            check_id: "ci-report/preflight".to_owned(),
+            fingerprint: "ci/reporting:preflight-failure".to_owned(),
+            category: "ci/reporting".to_owned(),
+            rule: Some("preflight-failure".to_owned()),
+            severity: Severity::Error,
+            subject: manifest.display().to_string(),
+            location: None,
+            what_broke: format!("CI reporter preflight failed closed: {error:#}"),
+            raw_evidence: Evidence {
+                excerpt: format!("{error:#}"),
+                log_ref: None,
+                exit_code: Some(QualificationVerdict::Incomplete.gate_exit_code()),
+                sqlstate: None,
+            },
+            diagnosis: Diagnosis {
+                status: DiagnosisStatus::Confirmed,
+                summary: "The independent CI reporter could not load or validate the run manifest."
+                    .to_owned(),
+                provenance: vec![format!("manifest={}", manifest.display())],
+            },
+            suggested_action: SuggestedAction {
+                kind: ActionKind::Investigate,
+                summary: "Verify the expected-check manifest exists and conforms to `simit.ci-manifest.v1`."
+                    .to_owned(),
+                command: None,
+            },
+            blocked_by: Vec::new(),
+            related_fingerprints: Vec::new(),
+            attribution: None,
+        }],
+        grouped_findings: Vec::new(),
+    }
 }
 
 fn format_disposition(disposition: Disposition) -> &'static str {
