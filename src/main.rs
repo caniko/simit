@@ -10,6 +10,12 @@ fn main() {
             eprintln!("simit: {gate_exit}");
             std::process::exit(gate_exit.code());
         }
+        if let Some(report_exit) =
+            err.downcast_ref::<simit::ci_runtime::report_runner::ReportGateExit>()
+        {
+            eprintln!("simit: {report_exit}");
+            std::process::exit(report_exit.code());
+        }
         if let Some(test_exit) = err.downcast_ref::<commands::test::TestExit>() {
             std::process::exit(test_exit.code());
         }

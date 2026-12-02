@@ -18,6 +18,8 @@ pub enum Command {
     VerifyOriginalRetention(RetentionArgs),
     /// Report which CI workflows and jobs/steps consumed the most wall-clock time.
     Usage(crate::ci_usage::cli::UsageArgs),
+    /// Reconcile expected-check manifest, execution receipts, findings, and native CI outcomes.
+    Report(Box<super::report_runner::ReportArgs>),
 }
 
 /// Source-enrolled custody capture inputs.
@@ -447,6 +449,7 @@ pub fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Usage(args) => crate::ci_usage::run(args),
+        Command::Report(args) => super::report_runner::run(&args),
     }
 }
 
