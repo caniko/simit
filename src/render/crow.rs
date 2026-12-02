@@ -399,7 +399,14 @@ fn build_workflow(
                 };
                 for (selection, targets, members) in ci::test_selections(package, options, pass) {
                     let features = ci::feature_args(options, members, pass);
-                    let test = format!("{prefix}{harness}{locked}{features}{selection}{targets}");
+                    let no_fail_fast = if options.single_pass {
+                        " --no-fail-fast"
+                    } else {
+                        ""
+                    };
+                    let test = format!(
+                        "{prefix}{harness}{locked}{no_fail_fast}{features}{selection}{targets}"
+                    );
                     let name = if members.is_some() {
                         format!("{name}-{}", targets.trim_start_matches(" --"))
                     } else {
@@ -528,9 +535,74 @@ fn build_workflow(
             name if name.ends_with("-doctests") => 5,
             _ => 6,
         });
-        steps = vec![
-            Step::new("cargo-ci", image).commands(steps.into_iter().flat_map(|step| step.commands)),
-        ];
+        if options.single_pass {
+            let mut combined = Step::new("cargo-ci", image);
+            let mut checks = Vec::new();
+            for step in steps {
+                if step.name == "project-setup" {
+                    combined = combined.commands(step.commands);
+                } else {
+                    checks.push(step);
+                }
+            }
+            if !checks.is_empty() {
+                let mut script = String::from("simit_failed=0\nsimit_summary=\"\"\n");
+                for check in checks {
+                    let body = check.commands.join("\n");
+                    writeln!(
+                        script,
+                        "printf '\\n=== [single-pass] %s ===\\n' '{name}'\n\
+set +e\n\
+(\n\
+set -e\n\
+{body}\n\
+)\n\
+simit_rc=$$?\n\
+set -e\n\
+if [ \"$$simit_rc\" -eq 0 ]; then\n\
+  simit_summary=\"$${{simit_summary}}PASS  {name}\\n\"\n\
+else\n\
+  simit_failed=1\n\
+  simit_summary=\"$${{simit_summary}}FAIL  {name} (exit $$simit_rc)\\n\"\n\
+fi",
+                        name = check.name,
+                    )
+                    .expect("write");
+                }
+                script.push_str(
+                    "printf '\\n=== Single-Pass CI Accounting ===\\n%b' \"$$simit_summary\"\n\
+if [ \"$$simit_failed\" -ne 0 ]; then\n\
+  printf 'FAIL-CLOSED: one or more checks failed in single-pass run\\n' >&2\n\
+  exit 1\n\
+fi",
+                );
+                combined = combined.command(script);
+            }
+            steps = vec![combined];
+        } else {
+            steps = vec![
+                Step::new("cargo-ci", image)
+                    .commands(steps.into_iter().flat_map(|step| step.commands)),
+            ];
+        }
+    } else if options.single_pass {
+        // In non-combined Crow mode, run independent checks even if a sibling
+        // fails, while keeping setup steps fail-fast prerequisites.
+        let mut setup_names = Vec::new();
+        for step in &mut steps {
+            if matches!(step.name.as_str(), "nix-config" | "project-setup") {
+                setup_names.push(step.name.clone());
+                continue;
+            }
+            if !setup_names.is_empty() && step.depends_on.is_empty() {
+                step.depends_on.clone_from(&setup_names);
+            }
+            if step.when.is_empty() {
+                let mut cond = BTreeMap::new();
+                cond.insert("status".to_owned(), json!(["success", "failure"]));
+                step.when.push(cond);
+            }
+        }
     }
     if runtime == Runtime::Cargo {
         for step in &mut steps {

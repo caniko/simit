@@ -211,6 +211,7 @@ pub struct CiOptions {
     pub ci_nix_substituters: Vec<String>,
     pub ci_nix_trusted_public_keys: Vec<String>,
     pub independent_lanes: bool,
+    pub single_pass: bool,
     pub separate_events: bool,
     pub push_branches: Vec<String>,
     pub nix_builds: Vec<String>,
@@ -290,6 +291,7 @@ impl Default for CiOptions {
             ci_nix_substituters: Vec::new(),
             ci_nix_trusted_public_keys: Vec::new(),
             independent_lanes: false,
+            single_pass: false,
             separate_events: false,
             push_branches: Vec::new(),
             nix_builds: Vec::new(),
@@ -3222,6 +3224,9 @@ fn ci_workflow_single_job(
     }
 
     push_sccache_stats_step(&mut workflow, platform, runtime);
+    if options.single_pass && platform == Platform::Github {
+        push_single_pass_report_job(&mut workflow, &["test"], &runners.ci);
+    }
     push_required_gate_jobs(
         &mut workflow,
         platform,
@@ -3548,16 +3553,18 @@ fn ci_workflow_multi_job(
         writeln!(workflow, "  {}:", job.name).expect("write");
         push_member_job_name(&mut workflow, package, options, &job.name);
         let mut needs: Vec<&str> = Vec::new();
-        if platform == Platform::Github && idx > 0 && gate_first {
-            needs.push(&first_job_name);
-        }
-        if let Some(q_idx) = quality_job_idx
-            && idx != q_idx
-            && job.has_slow
-        {
-            let q_name = jobs[q_idx].name.as_str();
-            if !needs.contains(&q_name) {
-                needs.push(q_name);
+        if !options.single_pass {
+            if platform == Platform::Github && idx > 0 && gate_first {
+                needs.push(&first_job_name);
+            }
+            if let Some(q_idx) = quality_job_idx
+                && idx != q_idx
+                && job.has_slow
+            {
+                let q_name = jobs[q_idx].name.as_str();
+                if !needs.contains(&q_name) {
+                    needs.push(q_name);
+                }
             }
         }
         if platform == Platform::Github {
@@ -3596,6 +3603,11 @@ fn ci_workflow_multi_job(
 
         workflow.push_str(&job.steps);
         push_sccache_stats_step(&mut workflow, platform, runtime);
+    }
+
+    if options.single_pass && platform == Platform::Github && !jobs.is_empty() {
+        let lane_names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+        push_single_pass_report_job(&mut workflow, &lane_names, &runners.ci);
     }
 
     push_required_gate_jobs(
@@ -3651,6 +3663,20 @@ fn push_member_job_name(workflow: &mut String, package: &Package, options: &CiOp
 /// scoped `env` so test-only services/credentials never leak into unrelated
 /// publishing or artifact jobs. Any gate failure fails the workflow and
 /// blocks publication (failure propagation via job status).
+fn push_single_pass_report_job(
+    workflow: &mut String,
+    lane_names: &[&str],
+    runner: &ResolvedRunner,
+) {
+    writeln!(
+        workflow,
+        "\n  ci-report:\n    needs: [{}]\n    if: always()\n    runs-on: {}\n    steps:\n      - name: Reconcile single-pass outcomes\n        env:\n          SIMIT_NEEDS_JSON: ${{{{ toJSON(needs) }}}}\n        run: |\n          set -euo pipefail\n          python3 - <<'PY'\n          import json, os, sys\n          needs = json.loads(os.environ['SIMIT_NEEDS_JSON'])\n          failed = []\n          lines = ['## Single-Pass CI Job Accounting', '', '| Job | Result |', '|---|---|']\n          for name, info in sorted(needs.items()):\n              result = (info or {{}}).get('result', 'unknown')\n              lines.append(f'| `{{name}}` | `{{result}}` |')\n              if result != 'success':\n                  failed.append((name, result))\n          summary = '\\n'.join(lines) + '\\n'\n          print(summary)\n          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')\n          if summary_path:\n              with open(summary_path, 'a', encoding='utf-8') as fh:\n                  fh.write(summary)\n          if failed:\n              print('FAIL-CLOSED: non-success job(s): ' + ', '.join(f'{{n}}={{r}}' for n, r in failed), file=sys.stderr)\n              sys.exit(1)\n          PY",
+        lane_names.join(", "),
+        runs_on(runner),
+    )
+    .expect("write");
+}
+
 fn push_required_gate_jobs(
     workflow: &mut String,
     platform: Platform,
@@ -6331,9 +6357,8 @@ pub(super) fn cargo_format_command(package: &Package, options: &CiOptions) -> St
                for f do \
                    if ! rustfmt --edition {edition} --check < \"$f\" > \"$out\"; then \
                        if [ -s \"$out\" ]; then printf 'Diff in %s:\\n' \"$f\"; cat \"$out\"; fi; \
-                       exit 1; \
-                   fi; \
-                   if [ -s \"$out\" ]; then \
+                       failed=1; \
+                   elif [ -s \"$out\" ]; then \
                        printf 'Diff in %s:\\n' \"$f\"; cat \"$out\"; failed=1; \
                    fi; \
                done; exit \"$failed\""
@@ -6395,9 +6420,14 @@ fn push_test_steps(
         for (selector, targets, members) in test_selections(package, options, pass) {
             let features = feature_args(options, members, pass);
             let suffix = if members.is_some() { targets } else { "" };
+            let no_fail_fast = if options.single_pass {
+                " --no-fail-fast"
+            } else {
+                ""
+            };
             writeln!(
                 workflow,
-                "      - name: {name}{suffix}\n        run: {prefix}{harness}{selector}{targets}{features}\n"
+                "      - name: {name}{suffix}\n        run: {prefix}{harness}{no_fail_fast}{selector}{targets}{features}\n"
             )
             .expect("write");
         }
