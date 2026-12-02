@@ -224,6 +224,38 @@ pub fn execute(args: &ReportArgs) -> Result<(ReconciledReport, String)> {
                 });
             },
         )?;
+        // Also load any safe relative `findings_ref` explicitly referenced by
+        // collected receipts inside `input_dir`, even if its filename does not
+        // end in `.findings.json`.
+        let referenced_findings: Vec<String> = receipts
+            .iter()
+            .filter_map(|raw| {
+                serde_json::from_str::<Value>(&raw.raw_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("findings_ref")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+            })
+            .filter(|rel| super::report_contract::is_safe_relative_path(rel))
+            .collect();
+        for rel in referenced_findings {
+            let candidate = input_dir.join(&rel);
+            if candidate.is_file() {
+                let canon = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                if seen_findings_files.insert(canon) {
+                    let raw_json = read_bounded_utf8(&candidate, args.max_file_bytes)
+                        .unwrap_or_else(|err| {
+                            format!("{{\"__read_error__\": {:?}}}", err.to_string())
+                        });
+                    findings.push(RawFindingsInput {
+                        source_path: rel,
+                        raw_json,
+                    });
+                }
+            }
+        }
     }
 
     for dir in &args.receipts_dirs {
