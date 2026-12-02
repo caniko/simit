@@ -19,6 +19,7 @@ pub const LOCAL_GATE_PATH: &str = "scripts/ci-local.sh";
 fn runner_only(command: &str) -> bool {
     command.contains("$GITHUB_")
         || command.contains("${{")
+        || command.contains("SIMIT_NEEDS_JSON")
         || command.contains("git config --global")
 }
 

@@ -222,6 +222,65 @@ pub fn reconcile(input: &ReconcileInput) -> Result<ReconciledReport> {
         accounting.push(check_row);
     }
 
+    // Validate manifest-declared prerequisites for every passing required check,
+    // including non-required prerequisites. A dependent cannot qualify as passed
+    // when any declared prerequisite failed, was missing, or had invalid evidence.
+    let status_by_id: BTreeMap<String, (Disposition, bool, bool, bool)> = accounting
+        .iter()
+        .map(|row| {
+            (
+                row.check_id.clone(),
+                (
+                    row.disposition,
+                    row.receipt_valid,
+                    row.reconciliation_errors.is_empty(),
+                    row.manifest_applicable,
+                ),
+            )
+        })
+        .collect();
+    for (idx, check) in manifest.checks.iter().enumerate() {
+        if !(check.required && check.applicability.is_applicable()) {
+            continue;
+        }
+        if accounting[idx].disposition != Disposition::Passed || !accounting[idx].receipt_valid {
+            continue;
+        }
+        let mut bad_prereqs = Vec::new();
+        for prereq_id in &check.prerequisites {
+            let ok =
+                status_by_id
+                    .get(prereq_id)
+                    .is_some_and(|&(disp, valid, no_errors, applicable)| {
+                        !applicable || (disp == Disposition::Passed && valid && no_errors)
+                    });
+            if !ok {
+                bad_prereqs.push(prereq_id.clone());
+            }
+        }
+        if !bad_prereqs.is_empty() {
+            let msg = format!(
+                "Check `{}` claimed passed while declared prerequisite(s) were not validly passed: {:?}",
+                check.id, bad_prereqs
+            );
+            accounting[idx].receipt_valid = false;
+            accounting[idx].reconciliation_errors.push(msg.clone());
+            accounting[idx].finding_count += 1;
+            raw_findings.push(reporting_finding(
+                &check.id,
+                "unsatisfied-prerequisite",
+                Severity::Error,
+                msg,
+                format!("prerequisites={:?} unsatisfied={bad_prereqs:?}", check.prerequisites),
+                "A required dependent check cannot qualify as passed when a declared prerequisite failed, was missing, or had invalid evidence.",
+                bad_prereqs.iter().map(|p| format!("prerequisite={p}")).collect(),
+                ActionKind::Investigate,
+                "Verify prerequisite execution receipts and ensure dependents are blocked when a prerequisite does not pass.",
+            ));
+            required_incomplete = true;
+        }
+    }
+
     // Preserve any stray parse/validation errors not attributable to a manifest check.
     for (_, errs) in receipt_errors_by_check {
         required_incomplete = true;
@@ -524,13 +583,12 @@ fn reconcile_one_check(
         }
     }
 
-    // Reconcile against native CI job status.
+    // Reconcile against native CI job status: any non-success native outcome
+    // (including Failed, Cancelled, TimedOut, Skipped, or Unknown) contradicts
+    // a passing receipt for an applicable check.
     if let Some(native_job) = native
         && receipt.disposition == Disposition::Passed
-        && matches!(
-            native_job.status,
-            NativeJobStatus::Failed | NativeJobStatus::Cancelled | NativeJobStatus::TimedOut
-        )
+        && native_job.status != NativeJobStatus::Passed
     {
         receipt_valid = false;
         let msg = format!(

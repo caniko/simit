@@ -5,6 +5,7 @@
 //! Rust crates.
 
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -17,6 +18,7 @@ use super::report_contract::{
     RECEIPT_SCHEMA, RunIdentity, Severity, SuggestedAction,
 };
 use super::report_reconcile::{RawFindingsInput, RawReceiptInput};
+use super::report_runner::read_bounded_utf8;
 
 const MAX_TAIL_BYTES: usize = 2048;
 
@@ -37,8 +39,9 @@ pub struct AdaptedRecords {
 pub fn adapt_nix_group_receipt(
     receipt_path: &Path,
     manifest: &ExpectedCheckManifest,
+    max_file_bytes: u64,
 ) -> Result<AdaptedRecords> {
-    let raw = fs::read_to_string(receipt_path)
+    let raw = read_bounded_utf8(receipt_path, max_file_bytes)
         .with_context(|| format!("reading nix-group receipt {}", receipt_path.display()))?;
     let group: GroupReceipt = serde_json::from_str(&raw)
         .with_context(|| format!("decoding nix-group receipt {}", receipt_path.display()))?;
@@ -155,7 +158,7 @@ pub fn adapt_nix_group_receipt(
                 },
                 findings: vec![Finding {
                     id: None,
-                    check_id: check_id.clone(),
+                    check_id,
                     fingerprint: format!("nix/build:{rule}:{}", member.installable),
                     category: "nix/build".to_owned(),
                     rule: Some(rule.to_owned()),
@@ -197,6 +200,31 @@ pub fn adapt_nix_group_receipt(
         }
     }
 
+    // Fail closed if the Nix group receipt did not explicitly finalize
+    // (e.g. cancelled after saving the last member but before finalization),
+    // while preserving all member diagnostics above.
+    let all_members_passed = group.results.iter().all(|m| {
+        let hooks_ok = m
+            .post_build_statuses
+            .iter()
+            .chain(&m.post_build_always_statuses)
+            .all(|&code| code == 0);
+        m.exit_status == 0 && m.output_map_valid && hooks_ok && m.fresh_execution.unwrap_or(true)
+    });
+    if !group.complete
+        || group.success.is_none()
+        || (all_members_passed && group.success != Some(true))
+    {
+        receipts.push(RawReceiptInput {
+            source_path: format!("{source_prefix}#group-incomplete"),
+            expected_check_id: None,
+            raw_json: format!(
+                "{{\"__incomplete_nix_group__\":\"nix-group receipt did not finalize (complete={}, success={:?})\"}}",
+                group.complete, group.success
+            ),
+        });
+    }
+
     Ok(AdaptedRecords { receipts, findings })
 }
 
@@ -206,6 +234,12 @@ struct HarborCiReportWire {
     success: bool,
     #[allow(dead_code, reason = "Present in harbor-xtask PipelineReport JSON")]
     elapsed_ms: u128,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    attempt: Option<u64>,
     steps: Vec<HarborCiStepWire>,
 }
 
@@ -221,16 +255,28 @@ struct HarborCiStepWire {
 }
 
 /// Convert an existing `harbor-ci --report` (`harbor_xtask::PipelineReport`) JSON
-/// into per-step receipts and findings bound to `run`.
+/// into per-step receipts and findings. Run identity (`revision`, `run_id`,
+/// `attempt`) is taken strictly from the artifact itself; legacy artifacts
+/// without run-bound provenance cannot qualify as passed (fail-closed) while
+/// still surfacing all captured step diagnostics.
 pub fn adapt_harbor_ci_report(
     report_path: &Path,
     manifest: &ExpectedCheckManifest,
-    run: &RunIdentity,
+    _run: &RunIdentity,
+    max_file_bytes: u64,
 ) -> Result<AdaptedRecords> {
-    let raw = fs::read_to_string(report_path)
+    let raw = read_bounded_utf8(report_path, max_file_bytes)
         .with_context(|| format!("reading harbor-ci report {}", report_path.display()))?;
     let wire: HarborCiReportWire = serde_json::from_str(&raw)
         .with_context(|| format!("decoding harbor-ci report {}", report_path.display()))?;
+
+    let revision = wire
+        .revision
+        .unwrap_or_else(|| "unverified-legacy-harbor-ci-report".to_owned());
+    let run_id = wire
+        .run_id
+        .unwrap_or_else(|| "unverified-legacy".to_owned());
+    let attempt = wire.attempt.unwrap_or(0);
 
     let source_prefix = report_path.display().to_string();
     let mut receipts = Vec::new();
@@ -255,9 +301,9 @@ pub fn adapt_harbor_ci_report(
         let receipt = ExecutionReceipt {
             schema: RECEIPT_SCHEMA.to_owned(),
             check_id: check_id.clone(),
-            revision: run.revision.clone(),
-            run_id: run.run_id.clone(),
-            attempt: run.attempt,
+            revision: revision.clone(),
+            run_id: run_id.clone(),
+            attempt,
             disposition,
             exit_code: Some(i32::from(!step.success)),
             signal: None,
@@ -297,9 +343,9 @@ pub fn adapt_harbor_ci_report(
             let doc = FindingsDocument {
                 schema: FINDINGS_SCHEMA.to_owned(),
                 check_id: check_id.clone(),
-                revision: run.revision.clone(),
-                run_id: run.run_id.clone(),
-                attempt: run.attempt,
+                revision: revision.clone(),
+                run_id: run_id.clone(),
+                attempt,
                 producer: ProducerInfo {
                     name: "simit-harbor-ci-adapter".to_owned(),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -307,7 +353,7 @@ pub fn adapt_harbor_ci_report(
                 },
                 findings: vec![Finding {
                     id: None,
-                    check_id: check_id.clone(),
+                    check_id,
                     fingerprint: format!("rust/harbor-ci:step-failed:{}", sanitize_id_segment(&step.label)),
                     category: "rust/harbor-ci".to_owned(),
                     rule: Some("step-failed".to_owned()),
@@ -358,6 +404,12 @@ struct HarborDbRehearsalWire {
     status: String,
     database: String,
     #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    attempt: Option<u64>,
+    #[serde(default)]
     steps: Vec<HarborDbStepWire>,
     #[serde(default)]
     probes: Vec<HarborDbProbeWire>,
@@ -393,9 +445,10 @@ struct HarborDbProbeWire {
 pub fn adapt_harbor_db_rehearsal(
     receipt_path: &Path,
     check_id: &str,
-    run: &RunIdentity,
+    _run: &RunIdentity,
+    max_file_bytes: u64,
 ) -> Result<AdaptedRecords> {
-    let raw = fs::read_to_string(receipt_path).with_context(|| {
+    let raw = read_bounded_utf8(receipt_path, max_file_bytes).with_context(|| {
         format!(
             "reading harbor-db rehearsal receipt {}",
             receipt_path.display()
@@ -412,6 +465,14 @@ pub fn adapt_harbor_db_rehearsal(
         "unsupported harbor-db rehearsal receipt schema `{}`",
         wire.schema
     );
+
+    let revision = wire
+        .revision
+        .unwrap_or_else(|| "unverified-legacy-harbor-db-rehearsal".to_owned());
+    let run_id = wire
+        .run_id
+        .unwrap_or_else(|| "unverified-legacy".to_owned());
+    let attempt = wire.attempt.unwrap_or(0);
 
     let source_path = receipt_path.display().to_string();
     let passed = wire.status == "passed";
@@ -589,9 +650,9 @@ pub fn adapt_harbor_db_rehearsal(
     let receipt = ExecutionReceipt {
         schema: RECEIPT_SCHEMA.to_owned(),
         check_id: check_id.to_owned(),
-        revision: run.revision.clone(),
-        run_id: run.run_id.clone(),
-        attempt: run.attempt,
+        revision: revision.clone(),
+        run_id: run_id.clone(),
+        attempt,
         disposition,
         exit_code: Some(i32::from(!passed)),
         signal: None,
@@ -613,9 +674,9 @@ pub fn adapt_harbor_db_rehearsal(
         let doc = FindingsDocument {
             schema: FINDINGS_SCHEMA.to_owned(),
             check_id: check_id.to_owned(),
-            revision: run.revision.clone(),
-            run_id: run.run_id.clone(),
-            attempt: run.attempt,
+            revision,
+            run_id,
+            attempt,
             producer: ProducerInfo {
                 name: "simit-harbor-db-adapter".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -675,9 +736,14 @@ pub(crate) fn sanitize_id_segment(raw: &str) -> String {
 }
 
 fn read_tail_bounded(path: &Path, max_bytes: usize) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    let start = bytes.len().saturating_sub(max_bytes);
-    Some(String::from_utf8_lossy(&bytes[start..]).trim().to_owned())
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let start = len.saturating_sub(max_u64);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len - start).unwrap_or(max_bytes));
+    file.take(max_u64).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
 fn tail_str(text: &str, max_bytes: usize) -> String {

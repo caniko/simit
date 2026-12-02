@@ -105,6 +105,7 @@ provider = "actions"
 platform = "github"
 runtime = "cargo"
 single_pass = true
+local_gate = true
 "#,
     )
     .expect("simit.toml");
@@ -122,7 +123,18 @@ single_pass = true
 
     let ci_yaml = fs::read_to_string(root.join(".github/workflows/ci.yaml")).expect("ci.yaml");
     assert!(ci_yaml.contains("  ci-report:\n"), "{ci_yaml}");
+    assert!(ci_yaml.contains("needs: [changes, test]"), "{ci_yaml}");
     assert!(ci_yaml.contains("if: always()"), "{ci_yaml}");
     assert!(ci_yaml.contains("toJSON(needs)"), "{ci_yaml}");
+    assert!(ci_yaml.contains("SIMIT_CODE_CHANGED"), "{ci_yaml}");
+    assert!(ci_yaml.contains("continue-on-error: true"), "{ci_yaml}");
+    assert!(ci_yaml.contains("Finalize single-pass steps"), "{ci_yaml}");
     assert!(ci_yaml.contains("--no-fail-fast"), "{ci_yaml}");
+
+    let local_sh = fs::read_to_string(root.join("scripts/ci-local.sh")).expect("ci-local.sh");
+    assert!(!local_sh.contains("SIMIT_NEEDS_JSON"), "{local_sh}");
+    assert!(
+        !local_sh.contains("Finalize single-pass steps"),
+        "{local_sh}"
+    );
 }

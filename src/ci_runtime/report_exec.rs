@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::report_contract::{
     Applicability, Disposition, ExecutionReceipt, ExpectedCheck, ExpectedCheckManifest,
@@ -225,8 +226,9 @@ fn execute_one_check(
     base_cwd: &Path,
     out_dir: &Path,
 ) -> Result<ExecutionReceipt> {
+    let id_hash = hex::encode(&Sha256::digest(check.id.as_bytes())[..6]);
     let log_rel = format!(
-        "logs/{}.log",
+        "logs/{}-{id_hash}.log",
         super::report_adapters::sanitize_id_segment(&check.id)
     );
     let log_abs = out_dir.join(&log_rel);
@@ -249,6 +251,11 @@ fn execute_one_check(
     };
 
     let mut command = Command::new(&cmd_spec.argv[0]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     command
         .args(&cmd_spec.argv[1..])
         .current_dir(&check_cwd)
@@ -318,7 +325,7 @@ fn execute_one_check(
             break (disp, code, sig);
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
+            terminate_process_tree(&mut child);
             let status = child.wait()?;
             break (Disposition::TimedOut, status.code(), exit_signal(status));
         }
@@ -400,6 +407,21 @@ fn producer_info() -> ProducerInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         format: Some(COMMANDS_SCHEMA.to_owned()),
     }
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(child: &mut std::process::Child) {
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn terminate_process_tree(child: &mut std::process::Child) {
+    let _ = child.kill();
 }
 
 #[cfg(unix)]

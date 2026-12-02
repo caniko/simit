@@ -298,13 +298,16 @@ fn cli_adapters_ingest_nix_group_harbor_ci_and_harbor_db_rehearsal_receipts() {
     )
     .unwrap();
 
-    // 2. harbor-xtask PipelineReport JSON.
+    // 2. harbor-xtask PipelineReport JSON with verified run-bound provenance.
     let harbor_ci_path = scratch.path().join("harbor-ci-report.json");
     fs::write(
         &harbor_ci_path,
         serde_json::to_string_pretty(&json!({
             "success": false,
             "elapsed_ms": 4200,
+            "revision": rev,
+            "run_id": "777",
+            "attempt": 1,
             "steps": [
                 { "label": "cargo fmt", "success": true, "elapsed_ms": 200, "stdout": "", "stderr": "" },
                 { "label": "cargo test", "success": false, "elapsed_ms": 4000, "stdout": "test foo ... FAILED", "stderr": "" }
@@ -322,6 +325,9 @@ fn cli_adapters_ingest_nix_group_harbor_ci_and_harbor_db_rehearsal_receipts() {
             "schema": "harbor-db.rehearsal-receipt.v1",
             "status": "failed",
             "database": "pink_raven",
+            "revision": rev,
+            "run_id": "777",
+            "attempt": 1,
             "steps": [
                 { "name": "migrate", "expect_exit": 0, "exit_code": 0, "error": null, "stderr_tail": "" }
             ],

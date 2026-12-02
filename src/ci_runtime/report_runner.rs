@@ -297,7 +297,7 @@ pub fn execute(args: &ReportArgs) -> Result<(ReconciledReport, String)> {
 
     // Adapt existing upstream receipt formats into canonical records.
     for path in &args.nix_group_receipts {
-        match adapt_nix_group_receipt(path, &manifest) {
+        match adapt_nix_group_receipt(path, &manifest, args.max_file_bytes) {
             Ok(adapted) => {
                 receipts.extend(adapted.receipts);
                 findings.extend(adapted.findings);
@@ -313,7 +313,7 @@ pub fn execute(args: &ReportArgs) -> Result<(ReconciledReport, String)> {
     }
 
     for path in &args.harbor_ci_reports {
-        match adapt_harbor_ci_report(path, &manifest, &manifest.run) {
+        match adapt_harbor_ci_report(path, &manifest, &manifest.run, args.max_file_bytes) {
             Ok(adapted) => {
                 receipts.extend(adapted.receipts);
                 findings.extend(adapted.findings);
@@ -333,7 +333,7 @@ pub fn execute(args: &ReportArgs) -> Result<(ReconciledReport, String)> {
             bail!("--harbor-db-rehearsal expects CHECK_ID=PATH, got `{spec}`");
         };
         let path = Path::new(path_str);
-        match adapt_harbor_db_rehearsal(path, check_id, &manifest.run) {
+        match adapt_harbor_db_rehearsal(path, check_id, &manifest.run, args.max_file_bytes) {
             Ok(adapted) => {
                 receipts.extend(adapted.receipts);
                 findings.extend(adapted.findings);
@@ -694,7 +694,7 @@ fn scan_contract_files(
     Ok(())
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String> {
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String> {
     let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut buffer = Vec::new();
     file.take(max_bytes.saturating_add(1))

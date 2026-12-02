@@ -3170,32 +3170,39 @@ fn ci_workflow_single_job(
             push_nix_cargo_cache_steps(&mut workflow, platform, &runners.ci, options, "test");
             push_nix_cargo_bin_path_step(&mut workflow);
             push_extra_setup_steps(&mut workflow, &options.extra_setup);
+            let mut check_steps = String::new();
             if options.check_command.is_none() {
                 if options.repository_checks {
                     write!(
-                        workflow,
+                        check_steps,
                         "      - name: Format check\n        run: |\n          # shellcheck disable=SC2016\n          {NIX_FORMAT_COMMAND}\n\n"
                     ).expect("write");
                 }
-                push_quality_ci_steps(&mut workflow, runtime, options);
+                push_quality_ci_steps(&mut check_steps, runtime, options);
             }
             match options.om_ci {
                 OmCiMode::Off => {
-                    push_nix_ci_legacy_steps(&mut workflow, platform, package, self_check, options);
+                    push_nix_ci_legacy_steps(
+                        &mut check_steps,
+                        platform,
+                        package,
+                        self_check,
+                        options,
+                    );
                 }
                 OmCiMode::Replace => {
-                    push_nix_check_steps(&mut workflow, options);
+                    push_nix_check_steps(&mut check_steps, options);
                     if options.repository_checks {
-                        push_om_ci_step(&mut workflow, options);
+                        push_om_ci_step(&mut check_steps, options);
                     }
                     if let Some(command) = options.check_command.as_deref() {
-                        workflow.push_str(&project_check_step_yaml(runtime, command));
+                        check_steps.push_str(&project_check_step_yaml(runtime, command));
                     } else {
-                        push_optional_ci_steps(&mut workflow, runtime, package, options);
+                        push_optional_ci_steps(&mut check_steps, runtime, package, options);
                     }
                     if self_check.enabled {
                         push_self_check_steps(
-                            &mut workflow,
+                            &mut check_steps,
                             platform,
                             runtime,
                             self_check,
@@ -3205,10 +3212,21 @@ fn ci_workflow_single_job(
                 }
                 OmCiMode::Augment => {
                     if options.repository_checks {
-                        push_om_ci_step(&mut workflow, options);
+                        push_om_ci_step(&mut check_steps, options);
                     }
-                    push_nix_ci_legacy_steps(&mut workflow, platform, package, self_check, options);
+                    push_nix_ci_legacy_steps(
+                        &mut check_steps,
+                        platform,
+                        package,
+                        self_check,
+                        options,
+                    );
                 }
+            }
+            if options.single_pass && platform == Platform::Github {
+                workflow.push_str(&apply_single_pass_job_steps(&check_steps));
+            } else {
+                workflow.push_str(&check_steps);
             }
         }
         Runtime::Cargo => {
@@ -3258,24 +3276,30 @@ fn push_cargo_ci_steps(
     push_rust_setup_step(workflow, platform);
     push_rust_cache_steps(workflow, platform, runner);
     push_extra_setup_steps(workflow, &options.extra_setup);
+    let mut check_steps = String::new();
     if let Some(command) = options.check_command.as_deref() {
-        workflow.push_str(&project_check_step_yaml(runtime, command));
+        check_steps.push_str(&project_check_step_yaml(runtime, command));
         if self_check.enabled {
-            push_self_check_steps(workflow, platform, runtime, self_check, options);
+            push_self_check_steps(&mut check_steps, platform, runtime, self_check, options);
         }
-        return;
+    } else {
+        if options.repository_checks {
+            check_steps.push_str(&cargo_format_step(package, options));
+        }
+        push_quality_ci_steps(&mut check_steps, runtime, options);
+        push_test_steps(&mut check_steps, runtime, package, options);
+        push_optional_ci_steps(&mut check_steps, runtime, package, options);
+        if self_check.enabled {
+            push_self_check_steps(&mut check_steps, platform, runtime, self_check, options);
+        }
+        push_clippy_steps(&mut check_steps, runtime, package, options);
+        push_package_crate_step(&mut check_steps, package, options);
     }
-    if options.repository_checks {
-        workflow.push_str(&cargo_format_step(package, options));
+    if options.single_pass && platform == Platform::Github {
+        workflow.push_str(&apply_single_pass_job_steps(&check_steps));
+    } else {
+        workflow.push_str(&check_steps);
     }
-    push_quality_ci_steps(workflow, runtime, options);
-    push_test_steps(workflow, runtime, package, options);
-    push_optional_ci_steps(workflow, runtime, package, options);
-    if self_check.enabled {
-        push_self_check_steps(workflow, platform, runtime, self_check, options);
-    }
-    push_clippy_steps(workflow, runtime, package, options);
-    push_package_crate_step(workflow, package, options);
 }
 
 fn runner_for_step<'a>(
@@ -3601,7 +3625,11 @@ fn ci_workflow_multi_job(
             }
         }
 
-        workflow.push_str(&job.steps);
+        if options.single_pass && platform == Platform::Github {
+            workflow.push_str(&apply_single_pass_job_steps(&job.steps));
+        } else {
+            workflow.push_str(&job.steps);
+        }
         push_sccache_stats_step(&mut workflow, platform, runtime);
     }
 
@@ -3663,15 +3691,95 @@ fn push_member_job_name(workflow: &mut String, package: &Package, options: &CiOp
 /// scoped `env` so test-only services/credentials never leak into unrelated
 /// publishing or artifact jobs. Any gate failure fails the workflow and
 /// blocks publication (failure propagation via job status).
+/// Transform independent check steps inside a GitHub Actions single-pass job so
+/// each step runs with `continue-on-error: true` and an explicit step `id`,
+/// followed by a fail-closed finalizer step that checks every step's outcome.
+/// Setup steps (checkout, toolchain, caches, `extra_setup`) run before this
+/// block and remain fail-fast prerequisites.
+fn apply_single_pass_job_steps(steps_yaml: &str) -> String {
+    let mut chunks: Vec<String> = Vec::new();
+    for line in steps_yaml.split_inclusive('\n') {
+        if line.starts_with("      - ") {
+            chunks.push(line.to_owned());
+        } else if let Some(last) = chunks.last_mut() {
+            last.push_str(line);
+        } else {
+            chunks.push(line.to_owned());
+        }
+    }
+
+    let mut out = String::with_capacity(steps_yaml.len() + 512);
+    let mut tracked: Vec<(String, String)> = Vec::new();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        if !chunk.starts_with("      - ") {
+            out.push_str(&chunk);
+            continue;
+        }
+        let existing_id = chunk.lines().find_map(|l| {
+            l.strip_prefix("        id:")
+                .map(|v| v.trim().trim_matches(['\'', '"']).to_owned())
+        });
+        let step_id = existing_id
+            .clone()
+            .unwrap_or_else(|| format!("sp_step_{idx}"));
+        let label = chunk
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("      - name:"))
+            .map_or_else(
+                || step_id.clone(),
+                |v| v.trim().trim_matches(['\'', '"']).to_owned(),
+            );
+        let has_continue = chunk
+            .lines()
+            .any(|l| l.trim_start().starts_with("continue-on-error:"));
+
+        let mut lines = chunk.split_inclusive('\n');
+        if let Some(first) = lines.next() {
+            out.push_str(first);
+            if existing_id.is_none() {
+                writeln!(out, "        id: {step_id}").expect("write");
+            }
+            if !has_continue {
+                out.push_str("        continue-on-error: true\n");
+            }
+            for rest in lines {
+                out.push_str(rest);
+            }
+        }
+        tracked.push((step_id, label));
+    }
+
+    if !tracked.is_empty() {
+        out.push_str(
+            "      - name: Finalize single-pass steps\n        if: always()\n        run: |\n          set -euo pipefail\n          failed=0\n",
+        );
+        for (step_id, label) in &tracked {
+            let safe_label = label.replace('\'', "'\\''");
+            writeln!(
+                out,
+                "          if [ \"${{{{ steps.{step_id}.outcome }}}}\" != \"success\" ] && [ \"${{{{ steps.{step_id}.outcome }}}}\" != \"skipped\" ]; then printf 'FAILED: %s (outcome=%s)\\n' '{safe_label}' \"${{{{ steps.{step_id}.outcome }}}}\" >&2; failed=1; fi"
+            )
+            .expect("write");
+        }
+        out.push_str("          exit \"$failed\"\n\n");
+    }
+
+    out
+}
+
 fn push_single_pass_report_job(
     workflow: &mut String,
     lane_names: &[&str],
     runner: &ResolvedRunner,
 ) {
+    let mut needs_list = Vec::with_capacity(lane_names.len() + 1);
+    needs_list.push(DOCS_GATE_JOB);
+    needs_list.extend_from_slice(lane_names);
     writeln!(
         workflow,
-        "\n  ci-report:\n    needs: [{}]\n    if: always()\n    runs-on: {}\n    steps:\n      - name: Reconcile single-pass outcomes\n        env:\n          SIMIT_NEEDS_JSON: ${{{{ toJSON(needs) }}}}\n        run: |\n          set -euo pipefail\n          python3 - <<'PY'\n          import json, os, sys\n          needs = json.loads(os.environ['SIMIT_NEEDS_JSON'])\n          failed = []\n          lines = ['## Single-Pass CI Job Accounting', '', '| Job | Result |', '|---|---|']\n          for name, info in sorted(needs.items()):\n              result = (info or {{}}).get('result', 'unknown')\n              lines.append(f'| `{{name}}` | `{{result}}` |')\n              if result != 'success':\n                  failed.append((name, result))\n          summary = '\\n'.join(lines) + '\\n'\n          print(summary)\n          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')\n          if summary_path:\n              with open(summary_path, 'a', encoding='utf-8') as fh:\n                  fh.write(summary)\n          if failed:\n              print('FAIL-CLOSED: non-success job(s): ' + ', '.join(f'{{n}}={{r}}' for n, r in failed), file=sys.stderr)\n              sys.exit(1)\n          PY",
-        lane_names.join(", "),
+        "\n  ci-report:\n    needs: [{}]\n    if: always()\n    runs-on: {}\n    steps:\n      - name: Reconcile single-pass outcomes\n        env:\n          SIMIT_NEEDS_JSON: ${{{{ toJSON(needs) }}}}\n          SIMIT_CODE_CHANGED: ${{{{ needs.{DOCS_GATE_JOB}.outputs.code }}}}\n        run: |\n          set -euo pipefail\n          python3 - <<'PY'\n          import json, os, sys\n          needs = json.loads(os.environ['SIMIT_NEEDS_JSON'])\n          changes_result = (needs.get('{DOCS_GATE_JOB}') or {{}}).get('result', 'unknown')\n          docs_only = changes_result == 'success' and os.environ.get('SIMIT_CODE_CHANGED') == 'false'\n          failed = []\n          lines = ['## Single-Pass CI Job Accounting', '', '| Job | Result |', '|---|---|']\n          for name, info in sorted(needs.items()):\n              result = (info or {{}}).get('result', 'unknown')\n              if name != '{DOCS_GATE_JOB}' and result == 'skipped' and docs_only:\n                  lines.append(f'| `{{name}}` | `skipped (docs-only)` |')\n                  continue\n              lines.append(f'| `{{name}}` | `{{result}}` |')\n              if result != 'success':\n                  failed.append((name, result))\n          summary = '\\n'.join(lines) + '\\n'\n          print(summary)\n          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')\n          if summary_path:\n              with open(summary_path, 'a', encoding='utf-8') as fh:\n                  fh.write(summary)\n          if failed:\n              print('FAIL-CLOSED: non-success job(s): ' + ', '.join(f'{{n}}={{r}}' for n, r in failed), file=sys.stderr)\n              sys.exit(1)\n          PY",
+        needs_list.join(", "),
         runs_on(runner),
     )
     .expect("write");
