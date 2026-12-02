@@ -453,10 +453,24 @@ fn build_workflow(
                 steps.push(step(name, image, command));
             }
             if !combined_nextest.is_empty() {
+                let nextest_body = if options.single_pass && combined_nextest.len() > 1 {
+                    let mut script = String::from("nextest_failed=0\n");
+                    for cmd in &combined_nextest {
+                        writeln!(
+                            script,
+                            "set +e\n(\nset -e\n{cmd}\n)\nif [ \"$?\" -ne 0 ]; then nextest_failed=1; fi\nset -e"
+                        )
+                        .expect("write");
+                    }
+                    script.push_str("exit \"$nextest_failed\"");
+                    script
+                } else {
+                    combined_nextest.join("\n")
+                };
                 steps.push(step(
                     "cargo-nextest",
                     image,
-                    Tool::Nextest.crow_scoped(&combined_nextest.join("\n")),
+                    Tool::Nextest.crow_scoped(&nextest_body),
                 ));
             }
         }
