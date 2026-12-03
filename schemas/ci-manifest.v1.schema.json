@@ -1,0 +1,209 @@
+{
+  "$defs": {
+    "Applicability": {
+      "description": "Declared applicability of an expected check.\n\nUnexplained skips are structurally unrepresentable: `NotApplicable` always\ncarries the selection rule and human-readable reason.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "state": {
+              "const": "applicable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "description": "Concrete reason the rule excluded this check for this run.",
+              "type": "string"
+            },
+            "rule": {
+              "description": "Identifier of the selection rule that excluded this check.",
+              "type": "string"
+            },
+            "state": {
+              "const": "not_applicable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "rule",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExecutionProfile": {
+      "additionalProperties": false,
+      "description": "Resource and runtime profile owned by the orchestrator for one check.",
+      "properties": {
+        "cores": {
+          "description": "Optional CPU core cap for this check.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_jobs": {
+          "description": "Optional single-owner concurrency cap (`max_jobs`) for this check.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry_budget": {
+          "default": 0,
+          "description": "Maximum bounded retries (0 for deterministic checks; >0 only for explicitly\nconfigured advisory/flaky tiers).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runner": {
+          "description": "Runner or pool selector (`ubuntu-24.04`, `crow-default`, `local`, etc.).",
+          "type": "string"
+        },
+        "runtime": {
+          "description": "Execution runtime (`cargo`, `nix`, `harbor-db`, `custom`, etc.).",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "description": "Maximum wall-clock seconds before timeout.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "runtime",
+        "runner",
+        "timeout_seconds"
+      ],
+      "type": "object"
+    },
+    "ExpectedCheck": {
+      "additionalProperties": false,
+      "description": "One declared check in the Expected-Check Manifest.\n\nThe manifest—never the producer—owns the `required` policy and the unique\nper-instance receipt path.",
+      "properties": {
+        "applicability": {
+          "$ref": "#/$defs/Applicability",
+          "description": "Declared applicability rule and reason."
+        },
+        "execution_profile": {
+          "$ref": "#/$defs/ExecutionProfile",
+          "description": "Execution profile and resource limits."
+        },
+        "id": {
+          "description": "Stable check identifier (unique within the manifest).",
+          "type": "string"
+        },
+        "lane": {
+          "description": "Logical CI lane or job name used for native CI outcome correlation.",
+          "type": "string"
+        },
+        "prerequisites": {
+          "description": "Genuine prerequisite check IDs whose outputs/state this check requires.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "receipt_path": {
+          "description": "Unique relative check-instance receipt path so retries/matrices never clobber.",
+          "type": "string"
+        },
+        "required": {
+          "description": "Whether this check gates qualification. Owned solely by the manifest.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "lane",
+        "required",
+        "applicability",
+        "execution_profile",
+        "receipt_path"
+      ],
+      "type": "object"
+    },
+    "RunIdentity": {
+      "additionalProperties": false,
+      "description": "Identity of a single CI qualification run and attempt.",
+      "properties": {
+        "attempt": {
+          "description": "1-indexed attempt number within `run_id`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "base_revision": {
+          "description": "Optional base revision when an explicit comparison baseline exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "description": "Trigger event (`pull_request`, `push`, `manual`, `local`, etc.).",
+          "type": "string"
+        },
+        "profile": {
+          "description": "Declared execution profile (e.g. `pr-default`, `trunk`, `local`).",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Exact 40-character lowercase hex Git commit SHA under qualification.",
+          "type": "string"
+        },
+        "run_id": {
+          "description": "Provider or local run identifier (non-empty).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision",
+        "run_id",
+        "attempt",
+        "event",
+        "profile"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Record Type 1: Expected-Check Manifest (`simit.ci-manifest.v1`).",
+  "properties": {
+    "checks": {
+      "items": {
+        "$ref": "#/$defs/ExpectedCheck"
+      },
+      "type": "array"
+    },
+    "run": {
+      "$ref": "#/$defs/RunIdentity"
+    },
+    "schema": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "run",
+    "checks"
+  ],
+  "title": "ExpectedCheckManifest",
+  "type": "object"
+}

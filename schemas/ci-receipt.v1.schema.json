@@ -1,0 +1,136 @@
+{
+  "$defs": {
+    "Disposition": {
+      "description": "Terminal disposition for every declared check.",
+      "enum": [
+        "passed",
+        "failed",
+        "blocked",
+        "cancelled",
+        "timed_out",
+        "infrastructure_error",
+        "not_applicable"
+      ],
+      "type": "string"
+    },
+    "ProducerInfo": {
+      "additionalProperties": false,
+      "description": "Producer metadata identifying the binary/adapter that emitted a receipt or findings document.",
+      "properties": {
+        "format": {
+          "description": "Producer-local schema or format identifier (optional detail).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Producer name (e.g. `simit`, `harbor-ci`, `harbor-db`, `pink-raven-ci`).",
+          "type": "string"
+        },
+        "version": {
+          "description": "Producer version or commit SHA.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Record Type 2: Per-Check Execution Receipt (`simit.ci-receipt.v1`).\n\nWritten atomically to the unique check-instance path declared by the\nmanifest. Deliberately carries NO `required` flag: the manifest owns policy.",
+  "properties": {
+    "attempt": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "blocked_by": {
+      "description": "Prerequisite check IDs that caused `disposition == Blocked`.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "check_id": {
+      "type": "string"
+    },
+    "disposition": {
+      "$ref": "#/$defs/Disposition"
+    },
+    "duration_ms": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "exit_code": {
+      "format": "int32",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "findings_ref": {
+      "description": "Optional relative path to the check's `simit.ci-findings.v1` file.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "log_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "not_applicable_reason": {
+      "description": "Required when `disposition == NotApplicable`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "not_applicable_rule": {
+      "description": "Required when `disposition == NotApplicable`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "producer": {
+      "$ref": "#/$defs/ProducerInfo"
+    },
+    "revision": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "schema": {
+      "type": "string"
+    },
+    "signal": {
+      "format": "int32",
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "check_id",
+    "revision",
+    "run_id",
+    "attempt",
+    "disposition",
+    "duration_ms",
+    "producer"
+  ],
+  "title": "ExecutionReceipt",
+  "type": "object"
+}

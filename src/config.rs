@@ -799,6 +799,11 @@ pub struct CiConfig {
     /// Start Rust, flake evaluation and optional realization independently.
     #[serde(default)]
     pub independent_lanes: bool,
+    /// Opt-in single-pass non-bailing CI qualification mode: removes unrelated
+    /// fail-fast gating across independent checks, adds `--no-fail-fast` to
+    /// Rust test runners, and enforces a fail-closed terminal summary/report.
+    #[serde(default)]
+    pub single_pass: bool,
     /// Retain independent GitHub Rust CI push and PR originals, including aggregate CI.
     #[serde(default)]
     pub separate_events: bool,
@@ -6296,6 +6301,7 @@ fn set_ci_table(table: &mut Table, ci: &CiConfig) -> Result<()> {
         set_optional_bool_default_true(table, "nix_flake_check", ci.nix_flake_check);
     }
     set_bool(table, "independent_lanes", ci.independent_lanes);
+    set_bool(table, "single_pass", ci.single_pass);
     set_bool(table, "separate_events", ci.separate_events);
     set_string_array(table, "push_branches", &ci.push_branches);
     set_optional_string(

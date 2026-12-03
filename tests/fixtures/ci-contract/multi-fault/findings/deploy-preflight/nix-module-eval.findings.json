@@ -1,0 +1,73 @@
+{
+  "schema": "simit.ci-findings.v1",
+  "check_id": "nix/module-eval",
+  "revision": "a1b2c3d400001111222233334444555566667777",
+  "run_id": "run-2002",
+  "attempt": 1,
+  "producer": {
+    "name": "simit",
+    "version": "0.21.0"
+  },
+  "findings": [
+    {
+      "id": "DEFECT-NIX-1",
+      "check_id": "nix/module-eval",
+      "fingerprint": "nix/module-eval:assertion:session-secret-isolation",
+      "category": "nix/module-eval",
+      "rule": "module-assertion",
+      "severity": "error",
+      "subject": "services.pink-raven.previewInstances.bad",
+      "location": {
+        "path": "nix/module-eval-check.nix",
+        "line": 467
+      },
+      "what_broke": "NixOS module assertion `session-secret-isolation` evaluated to false.",
+      "raw_evidence": {
+        "excerpt": "assertion failed: preview sessionSecretFile must be isolated from production",
+        "log_ref": "logs/deploy-preflight/nix-module-eval.log",
+        "exit_code": 1
+      },
+      "diagnosis": {
+        "status": "confirmed",
+        "summary": "Collected module evaluation recorded failed assertion `session-secret-isolation`.",
+        "provenance": [
+          "nix-eval-assertions:session-secret-isolation"
+        ]
+      },
+      "suggested_action": {
+        "kind": "heuristic",
+        "summary": "Verify preview instance sessionSecretFile isolation logic in nix/module.nix."
+      }
+    },
+    {
+      "id": "DEFECT-NIX-2",
+      "check_id": "nix/module-eval",
+      "fingerprint": "nix/module-eval:assertion:pg18-major-parity",
+      "category": "nix/module-eval",
+      "rule": "module-assertion",
+      "severity": "error",
+      "subject": "services.postgresql.package",
+      "location": {
+        "path": "nix/module-eval-check.nix",
+        "line": 27
+      },
+      "what_broke": "NixOS module assertion `pg18-major-parity` evaluated to false (observed postgresql_16, expected postgresql_18).",
+      "raw_evidence": {
+        "excerpt": "assertion failed: test cluster major 16 != declared production major 18",
+        "log_ref": "logs/deploy-preflight/nix-module-eval.log",
+        "exit_code": 1
+      },
+      "diagnosis": {
+        "status": "confirmed",
+        "summary": "Module evaluation uses postgresql_16 while the declared production PostgreSQL major is 18.",
+        "provenance": [
+          "nix-eval-assertions:pg18-major-parity"
+        ]
+      },
+      "suggested_action": {
+        "kind": "deterministic",
+        "summary": "Point nix/module-eval-check.nix at the single shared production PostgreSQL package definition (postgresql_18)."
+      }
+    }
+  ]
+}

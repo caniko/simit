@@ -1,0 +1,373 @@
+{
+  "$defs": {
+    "ActionKind": {
+      "description": "Epistemic confidence of a suggested next action.",
+      "oneOf": [
+        {
+          "const": "deterministic",
+          "description": "Exact, mechanically verified fix backed by confirmed provenance.",
+          "type": "string"
+        },
+        {
+          "const": "heuristic",
+          "description": "Best-effort heuristic guidance; operator should verify before applying.",
+          "type": "string"
+        },
+        {
+          "const": "investigate",
+          "description": "Next diagnostic step when root cause is unknown or ambiguous.",
+          "type": "string"
+        }
+      ]
+    },
+    "Attribution": {
+      "additionalProperties": false,
+      "description": "Explicit comparison-baseline provenance for PR attribution.\n\nAbsent in Milestone 1 unless a matching baseline artifact exists; never\nallows a pre-existing required failure to pass silently.",
+      "properties": {
+        "base_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "baseline_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "comparison_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/AttributionStatus"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "AttributionStatus": {
+      "description": "Baseline comparison status for optional PR attribution.",
+      "enum": [
+        "new",
+        "existing",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "Diagnosis": {
+      "additionalProperties": false,
+      "description": "Evidence-backed diagnosis attached to a finding.",
+      "properties": {
+        "provenance": {
+          "description": "Explicit provenance references (compiler codes, catalog queries, checksum diffs).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/DiagnosisStatus"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "DiagnosisStatus": {
+      "description": "Epistemic confidence of a finding's diagnosis.\n\nKeeps observation strictly separate from hypothesis.",
+      "oneOf": [
+        {
+          "const": "confirmed",
+          "description": "Proven by deterministic tool/catalog evidence recorded in `provenance`.",
+          "type": "string"
+        },
+        {
+          "const": "suspected",
+          "description": "Plausible inference from correlated evidence; not deterministically proven.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Failure observed without an established root cause.",
+          "type": "string"
+        }
+      ]
+    },
+    "Evidence": {
+      "additionalProperties": false,
+      "description": "Bounded raw evidence backing an observation.",
+      "properties": {
+        "excerpt": {
+          "type": "string"
+        },
+        "exit_code": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "log_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sqlstate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "excerpt"
+      ],
+      "type": "object"
+    },
+    "Finding": {
+      "additionalProperties": false,
+      "description": "One structured diagnostic finding.",
+      "properties": {
+        "attribution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Attribution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blocked_by": {
+          "description": "Confirmed prerequisite check IDs blocking this subject, if any.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "category": {
+          "description": "Hierarchical category (e.g. `lint/clippy`, `database/grants`, `ci/reporting`).",
+          "type": "string"
+        },
+        "check_id": {
+          "description": "Check ID that emitted this finding.",
+          "type": "string"
+        },
+        "diagnosis": {
+          "$ref": "#/$defs/Diagnosis"
+        },
+        "fingerprint": {
+          "description": "Deterministic key used to merge exact duplicate observations in display.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Optional stable defect/assertion ID (used for deterministic verification).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Location"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "raw_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "related_fingerprints": {
+          "description": "Suspected related finding fingerprints (presentation link only).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rule": {
+          "description": "Specific rule or error code (e.g. `clippy::unwrap_used`, `sqlstate.23502`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "subject": {
+          "description": "Affected crate, test, migration, table, role, or derivation.",
+          "type": "string"
+        },
+        "suggested_action": {
+          "$ref": "#/$defs/SuggestedAction"
+        },
+        "what_broke": {
+          "description": "Observable factual description of what broke (no speculation).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "check_id",
+        "fingerprint",
+        "category",
+        "severity",
+        "subject",
+        "what_broke",
+        "raw_evidence",
+        "diagnosis",
+        "suggested_action"
+      ],
+      "type": "object"
+    },
+    "Location": {
+      "additionalProperties": false,
+      "description": "Source or catalog location of a finding.",
+      "properties": {
+        "column": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ProducerInfo": {
+      "additionalProperties": false,
+      "description": "Producer metadata identifying the binary/adapter that emitted a receipt or findings document.",
+      "properties": {
+        "format": {
+          "description": "Producer-local schema or format identifier (optional detail).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Producer name (e.g. `simit`, `harbor-ci`, `harbor-db`, `pink-raven-ci`).",
+          "type": "string"
+        },
+        "version": {
+          "description": "Producer version or commit SHA.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "description": "Finding severity level.",
+      "enum": [
+        "error",
+        "warning",
+        "info"
+      ],
+      "type": "string"
+    },
+    "SuggestedAction": {
+      "additionalProperties": false,
+      "description": "Actionable next step attached to a finding.",
+      "properties": {
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ActionKind"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "summary"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Record Type 3: Per-Check Structured Findings Document (`simit.ci-findings.v1`).",
+  "properties": {
+    "attempt": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "check_id": {
+      "type": "string"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "type": "array"
+    },
+    "producer": {
+      "$ref": "#/$defs/ProducerInfo"
+    },
+    "revision": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "schema": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "check_id",
+    "revision",
+    "run_id",
+    "attempt",
+    "producer",
+    "findings"
+  ],
+  "title": "FindingsDocument",
+  "type": "object"
+}

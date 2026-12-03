@@ -1,0 +1,45 @@
+{
+  "schema": "simit.ci-findings.v1",
+  "check_id": "harbor-db/upgrade-compat",
+  "revision": "a1b2c3d400001111222233334444555566667777",
+  "run_id": "run-2002",
+  "attempt": 1,
+  "producer": {
+    "name": "harbor-db",
+    "version": "0.1.0"
+  },
+  "findings": [
+    {
+      "id": "DEFECT-DB-UPGRADE",
+      "check_id": "harbor-db/upgrade-compat",
+      "fingerprint": "database/upgrade:23502:migrations/0258_feature_kind.sql",
+      "category": "database/upgrade",
+      "rule": "sqlstate.23502",
+      "severity": "error",
+      "subject": "public.feature.kind",
+      "location": {
+        "path": "migrations/0258_feature_kind.sql",
+        "line": 3
+      },
+      "what_broke": "Upgrade over seeded baseline failed applying migration 0258 with SQLSTATE 23502 (`column \"kind\" of relation \"feature\" contains null values`).",
+      "raw_evidence": {
+        "excerpt": "ERROR:  23502: column \"kind\" of relation \"feature\" contains null values",
+        "log_ref": "logs/harbor-db/upgrade-compat.log",
+        "exit_code": 1,
+        "sqlstate": "23502"
+      },
+      "diagnosis": {
+        "status": "confirmed",
+        "summary": "Data requirement violated: existing rows in `public.feature` lack a value for the newly added NOT NULL column without a DEFAULT.",
+        "provenance": [
+          "pg18-rehearsal:sqlstate=23502",
+          "migration:0258_feature_kind.sql"
+        ]
+      },
+      "suggested_action": {
+        "kind": "heuristic",
+        "summary": "Provide a non-volatile DEFAULT if valid for historical rows, or split into nullable column + backfill + NOT VALID check constraint + VALIDATE CONSTRAINT."
+      }
+    }
+  ]
+}

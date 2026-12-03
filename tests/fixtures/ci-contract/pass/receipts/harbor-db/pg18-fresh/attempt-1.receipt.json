@@ -1,0 +1,15 @@
+{
+  "schema": "simit.ci-receipt.v1",
+  "check_id": "harbor-db/pg18-fresh",
+  "revision": "dc7c34ce11112222333344445555666677778888",
+  "run_id": "run-1001",
+  "attempt": 1,
+  "disposition": "passed",
+  "exit_code": 0,
+  "duration_ms": 11400,
+  "log_ref": "logs/harbor-db/pg18-fresh.log",
+  "producer": {
+    "name": "harbor-db",
+    "version": "0.1.0"
+  }
+}

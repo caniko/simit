@@ -1,0 +1,97 @@
+{
+  "schema": "simit.ci-manifest.v1",
+  "run": {
+    "revision": "dc7c34ce11112222333344445555666677778888",
+    "run_id": "run-1001",
+    "attempt": 1,
+    "event": "pull_request",
+    "profile": "pr-default"
+  },
+  "checks": [
+    {
+      "id": "rust/fmt",
+      "lane": "format-lint",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "nix",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 300,
+        "max_jobs": 1,
+        "cores": 2,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/format-lint/rust-fmt/attempt-1.receipt.json"
+    },
+    {
+      "id": "rust/unit-tests",
+      "lane": "unit-tests",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "cargo",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 900,
+        "max_jobs": 2,
+        "cores": 4,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/unit-tests/rust-unit-tests/attempt-1.receipt.json"
+    },
+    {
+      "id": "harbor-db/pg18-fresh",
+      "lane": "harbor-db",
+      "required": true,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "harbor-db",
+        "runner": "ubuntu-24.04",
+        "timeout_seconds": 600,
+        "max_jobs": 1,
+        "cores": 2,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/harbor-db/pg18-fresh/attempt-1.receipt.json"
+    },
+    {
+      "id": "nix/darwin-build",
+      "lane": "darwin",
+      "required": true,
+      "applicability": {
+        "state": "not_applicable",
+        "rule": "platform-filter:linux-only-project",
+        "reason": "flake.nix systems list is [\"x86_64-linux\"]; aarch64-darwin target is not declared."
+      },
+      "execution_profile": {
+        "runtime": "nix",
+        "runner": "macos-15",
+        "timeout_seconds": 1200,
+        "retry_budget": 0
+      },
+      "receipt_path": "receipts/darwin/nix-darwin-build/attempt-1.receipt.json"
+    },
+    {
+      "id": "e2e/perf-smoke",
+      "lane": "perf-advisory",
+      "required": false,
+      "applicability": {
+        "state": "applicable"
+      },
+      "execution_profile": {
+        "runtime": "custom",
+        "runner": "atlas-isolated",
+        "timeout_seconds": 600,
+        "max_jobs": 1,
+        "cores": 4,
+        "retry_budget": 1
+      },
+      "receipt_path": "receipts/perf-advisory/e2e-perf-smoke/attempt-1.receipt.json"
+    }
+  ]
+}
