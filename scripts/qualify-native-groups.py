@@ -44,6 +44,7 @@ with (root / 'production-build.log').open('wb') as log:
                                '--no-update-lock-file', '--max-jobs', '1', '--cores', '2',
                                '--option', 'accept-flake-config', 'false', '--option', 'access-tokens', '',
                                '--option', 'substituters', 'https://cache.nixos.org',
+                               '--option', 'http2', 'false', '--option', 'fallback', 'true',
                                f'github:caniko/simit/{head}#default', cwd=source, stderr=log))
 require(len(result) == 1 and set(result[0]['outputs']) == {'out'}, 'Invalid production inventory')
 engine = Path(result[0]['outputs']['out']) / 'bin/simit'
