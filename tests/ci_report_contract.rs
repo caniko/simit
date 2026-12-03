@@ -615,3 +615,200 @@ fn contract_validation_enforces_invariants_strictly() {
     }"#;
     assert!(serde_json::from_str::<ExecutionReceipt>(rogue_required_receipt).is_err());
 }
+
+#[test]
+fn fail_closed_transitive_prerequisite_chain_through_advisory_check() {
+    let run = RunIdentity {
+        revision: "dc7c34ce11112222333344445555666677778888".to_owned(),
+        base_revision: None,
+        run_id: "run-transitive-1".to_owned(),
+        attempt: 1,
+        event: "pull_request".to_owned(),
+        profile: "pr-default".to_owned(),
+    };
+    let exec_profile = ExecutionProfile {
+        runtime: "cargo".to_owned(),
+        runner: "ubuntu-24.04".to_owned(),
+        timeout_seconds: 600,
+        max_jobs: None,
+        cores: None,
+        retry_budget: 0,
+    };
+    let make_receipt = |check_id: &str, disposition: Disposition, exit_code: i32| {
+        serde_json::to_string(&ExecutionReceipt {
+            schema: RECEIPT_SCHEMA.to_owned(),
+            check_id: check_id.to_owned(),
+            revision: run.revision.clone(),
+            run_id: run.run_id.clone(),
+            attempt: run.attempt,
+            disposition,
+            exit_code: Some(exit_code),
+            signal: None,
+            duration_ms: 10,
+            log_ref: None,
+            blocked_by: Vec::new(),
+            not_applicable_rule: None,
+            not_applicable_reason: None,
+            findings_ref: None,
+            producer: ProducerInfo {
+                name: "simit".to_owned(),
+                version: "0.21.0".to_owned(),
+                format: None,
+            },
+        })
+        .expect("serialize receipt")
+    };
+
+    // Intentionally declare dependent C before intermediate advisory B and root advisory A
+    // so topological ordering (not manifest declaration order) must drive propagation.
+    let manifest = ExpectedCheckManifest {
+        schema: MANIFEST_SCHEMA.to_owned(),
+        run: run.clone(),
+        checks: vec![
+            ExpectedCheck {
+                id: "check/c-required".to_owned(),
+                lane: "lane-c".to_owned(),
+                required: true,
+                applicability: Applicability::Applicable,
+                prerequisites: vec!["check/b-advisory".to_owned()],
+                execution_profile: exec_profile.clone(),
+                receipt_path: "receipts/c.json".to_owned(),
+            },
+            ExpectedCheck {
+                id: "check/b-advisory".to_owned(),
+                lane: "lane-b".to_owned(),
+                required: false,
+                applicability: Applicability::Applicable,
+                prerequisites: vec!["check/a-advisory".to_owned()],
+                execution_profile: exec_profile.clone(),
+                receipt_path: "receipts/b.json".to_owned(),
+            },
+            ExpectedCheck {
+                id: "check/a-advisory".to_owned(),
+                lane: "lane-a".to_owned(),
+                required: false,
+                applicability: Applicability::Applicable,
+                prerequisites: Vec::new(),
+                execution_profile: exec_profile.clone(),
+                receipt_path: "receipts/a.json".to_owned(),
+            },
+        ],
+    };
+
+    let report = reconcile(&ReconcileInput {
+        manifest,
+        receipts: vec![
+            RawReceiptInput {
+                source_path: "receipts/a.json".to_owned(),
+                expected_check_id: Some("check/a-advisory".to_owned()),
+                raw_json: make_receipt("check/a-advisory", Disposition::Failed, 1),
+            },
+            RawReceiptInput {
+                source_path: "receipts/b.json".to_owned(),
+                expected_check_id: Some("check/b-advisory".to_owned()),
+                raw_json: make_receipt("check/b-advisory", Disposition::Passed, 0),
+            },
+            RawReceiptInput {
+                source_path: "receipts/c.json".to_owned(),
+                expected_check_id: Some("check/c-required".to_owned()),
+                raw_json: make_receipt("check/c-required", Disposition::Passed, 0),
+            },
+        ],
+        findings: Vec::new(),
+        native_jobs: Vec::new(),
+    })
+    .expect("reconcile transitive chain");
+
+    assert_eq!(report.verdict, QualificationVerdict::Incomplete);
+    assert_eq!(report.gate_exit_code, 2);
+
+    let b_row = report
+        .accounting
+        .iter()
+        .find(|row| row.check_id == "check/b-advisory")
+        .expect("b row");
+    assert!(!b_row.receipt_valid);
+    assert!(report.raw_findings.iter().any(|f| {
+        f.check_id == "check/b-advisory" && f.rule.as_deref() == Some("unsatisfied-prerequisite")
+    }));
+
+    let c_row = report
+        .accounting
+        .iter()
+        .find(|row| row.check_id == "check/c-required")
+        .expect("c row");
+    assert!(!c_row.receipt_valid);
+    assert!(report.raw_findings.iter().any(|f| {
+        f.check_id == "check/c-required" && f.rule.as_deref() == Some("unsatisfied-prerequisite")
+    }));
+
+    // Verify that an advisory-only chain without a required dependent still flags B's
+    // accounting without failing the overall required gate.
+    let advisory_only_manifest = ExpectedCheckManifest {
+        schema: MANIFEST_SCHEMA.to_owned(),
+        run: run.clone(),
+        checks: vec![
+            ExpectedCheck {
+                id: "check/r-unrelated".to_owned(),
+                lane: "lane-r".to_owned(),
+                required: true,
+                applicability: Applicability::Applicable,
+                prerequisites: Vec::new(),
+                execution_profile: exec_profile.clone(),
+                receipt_path: "receipts/r.json".to_owned(),
+            },
+            ExpectedCheck {
+                id: "check/b-advisory".to_owned(),
+                lane: "lane-b".to_owned(),
+                required: false,
+                applicability: Applicability::Applicable,
+                prerequisites: vec!["check/a-advisory".to_owned()],
+                execution_profile: exec_profile.clone(),
+                receipt_path: "receipts/b.json".to_owned(),
+            },
+            ExpectedCheck {
+                id: "check/a-advisory".to_owned(),
+                lane: "lane-a".to_owned(),
+                required: false,
+                applicability: Applicability::Applicable,
+                prerequisites: Vec::new(),
+                execution_profile: exec_profile,
+                receipt_path: "receipts/a.json".to_owned(),
+            },
+        ],
+    };
+    let advisory_report = reconcile(&ReconcileInput {
+        manifest: advisory_only_manifest,
+        receipts: vec![
+            RawReceiptInput {
+                source_path: "receipts/r.json".to_owned(),
+                expected_check_id: Some("check/r-unrelated".to_owned()),
+                raw_json: make_receipt("check/r-unrelated", Disposition::Passed, 0),
+            },
+            RawReceiptInput {
+                source_path: "receipts/a.json".to_owned(),
+                expected_check_id: Some("check/a-advisory".to_owned()),
+                raw_json: make_receipt("check/a-advisory", Disposition::Failed, 1),
+            },
+            RawReceiptInput {
+                source_path: "receipts/b.json".to_owned(),
+                expected_check_id: Some("check/b-advisory".to_owned()),
+                raw_json: make_receipt("check/b-advisory", Disposition::Passed, 0),
+            },
+        ],
+        findings: Vec::new(),
+        native_jobs: Vec::new(),
+    })
+    .expect("reconcile advisory-only chain");
+
+    assert_eq!(advisory_report.verdict, QualificationVerdict::Passed);
+    assert_eq!(advisory_report.gate_exit_code, 0);
+    assert!(
+        !advisory_report
+            .accounting
+            .iter()
+            .find(|row| row.check_id == "check/b-advisory")
+            .expect("b row")
+            .receipt_valid
+    );
+}

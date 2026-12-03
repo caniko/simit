@@ -228,25 +228,19 @@ pub fn reconcile(input: &ReconcileInput) -> Result<ReconciledReport> {
         accounting.push(check_row);
     }
 
-    // Validate manifest-declared prerequisites for every passing required check,
-    // including non-required prerequisites. A dependent cannot qualify as passed
-    // when any declared prerequisite failed, was missing, or had invalid evidence.
-    let status_by_id: BTreeMap<String, (Disposition, bool, bool, bool)> = accounting
+    // Validate manifest-declared prerequisites transitively in topological order
+    // across all applicable checks (both advisory and required). An intermediate
+    // advisory check whose prerequisite did not validly pass is invalidated first,
+    // which then propagates to any downstream required dependent.
+    let index_by_id: BTreeMap<&str, usize> = manifest
+        .checks
         .iter()
-        .map(|row| {
-            (
-                row.check_id.clone(),
-                (
-                    row.disposition,
-                    row.receipt_valid,
-                    row.reconciliation_errors.is_empty(),
-                    row.manifest_applicable,
-                ),
-            )
-        })
+        .enumerate()
+        .map(|(idx, check)| (check.id.as_str(), idx))
         .collect();
-    for (idx, check) in manifest.checks.iter().enumerate() {
-        if !(check.required && check.applicability.is_applicable()) {
+    for idx in topological_check_order(&manifest.checks, &index_by_id) {
+        let check = &manifest.checks[idx];
+        if !check.applicability.is_applicable() {
             continue;
         }
         if accounting[idx].disposition != Disposition::Passed || !accounting[idx].receipt_valid {
@@ -254,12 +248,13 @@ pub fn reconcile(input: &ReconcileInput) -> Result<ReconciledReport> {
         }
         let mut bad_prereqs = Vec::new();
         for prereq_id in &check.prerequisites {
-            let ok =
-                status_by_id
-                    .get(prereq_id)
-                    .is_some_and(|&(disp, valid, no_errors, applicable)| {
-                        !applicable || (disp == Disposition::Passed && valid && no_errors)
-                    });
+            let ok = index_by_id.get(prereq_id.as_str()).is_some_and(|&p_idx| {
+                let row = &accounting[p_idx];
+                !row.manifest_applicable
+                    || (row.disposition == Disposition::Passed
+                        && row.receipt_valid
+                        && row.reconciliation_errors.is_empty())
+            });
             if !ok {
                 bad_prereqs.push(prereq_id.clone());
             }
@@ -277,13 +272,21 @@ pub fn reconcile(input: &ReconcileInput) -> Result<ReconciledReport> {
                 "unsatisfied-prerequisite",
                 Severity::Error,
                 msg,
-                format!("prerequisites={:?} unsatisfied={bad_prereqs:?}", check.prerequisites),
-                "A required dependent check cannot qualify as passed when a declared prerequisite failed, was missing, or had invalid evidence.",
-                bad_prereqs.iter().map(|p| format!("prerequisite={p}")).collect(),
+                format!(
+                    "prerequisites={:?} unsatisfied={bad_prereqs:?}",
+                    check.prerequisites
+                ),
+                "A dependent check cannot qualify as passed when a declared prerequisite failed, was missing, or had invalid evidence.",
+                bad_prereqs
+                    .iter()
+                    .map(|p| format!("prerequisite={p}"))
+                    .collect(),
                 ActionKind::Investigate,
                 "Verify prerequisite execution receipts and ensure dependents are blocked when a prerequisite does not pass.",
             ));
-            required_incomplete = true;
+            if check.required {
+                required_incomplete = true;
+            }
         }
     }
 
@@ -1044,4 +1047,37 @@ fn build_grouped_findings(
     }
 
     groups
+}
+
+/// Return manifest check indices in deterministic topological order (prerequisites
+/// before dependents). `ExpectedCheckManifest::validate` guarantees acyclicity.
+fn topological_check_order(
+    checks: &[ExpectedCheck],
+    index_by_id: &BTreeMap<&str, usize>,
+) -> Vec<usize> {
+    fn visit(
+        idx: usize,
+        checks: &[ExpectedCheck],
+        index_by_id: &BTreeMap<&str, usize>,
+        visited: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        if visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        for prereq_id in &checks[idx].prerequisites {
+            if let Some(&prereq_idx) = index_by_id.get(prereq_id.as_str()) {
+                visit(prereq_idx, checks, index_by_id, visited, order);
+            }
+        }
+        order.push(idx);
+    }
+
+    let mut visited = vec![false; checks.len()];
+    let mut order = Vec::with_capacity(checks.len());
+    for idx in 0..checks.len() {
+        visit(idx, checks, index_by_id, &mut visited, &mut order);
+    }
+    order
 }
