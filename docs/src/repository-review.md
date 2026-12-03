@@ -161,9 +161,9 @@ fails rather than selecting another controller. Keep the workflow registered on
 the controller's default branch and publish the ref through its existing review
 process.
 
-Reusable callers may explicitly forward the optional report-only `GH_TOKEN`
-secret to the reporting job only. Omission keeps reporting manual. Generated
-clients forward no secrets.
+Callers may pass the optional report-only `GH_TOKEN` secret to the reusable
+workflow, which exposes it only to the exact-head comment step. Without the
+secret, reporting is manual. Generated clients forward no secrets.
 
 ## Explicit Nixpkgs additions and scoped broken warnings
 

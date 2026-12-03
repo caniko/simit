@@ -29,7 +29,7 @@ independent credential boundary. `Qualify publisher boundary` retains helper
 test results and the three generated credential-boundary regressions, including
 failed candidates.
 
-Generated release workflows require signed tags and signed artifacts.
+Generated release workflows require signed tags and sign artifacts by default.
 
 ## Trust Roots
 

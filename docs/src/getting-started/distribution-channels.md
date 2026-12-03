@@ -109,6 +109,10 @@ service, verification uses its community NuGet v2 feed. For custom HTTP(S) push
 sources, provide the NuGet v2 base URL or NuGet v3 service index. Packing and
 lookups never receive the configured API-key environment variable.
 
+Modde uses a fork for `chocolatey.nix_tool`. Upstreaming Chocolatey to nixpkgs
+does not block releases. Once Modde's nixpkgs pin includes the package, switch
+the tool to `nixpkgs#chocolatey` and verify `choco --version`.
+
 Use `simit dist chocolatey bump --pack` with the same package/archive options
 to keep a candidate without registry access or an API key. Actions release
 workflows restore and explicitly save the source-bound candidate before
@@ -320,6 +324,8 @@ their names as follows:
   `[chocolatey].api_key_env` defaults to `CHOCOLATEY_API_KEY`; set
   `[chocolatey].api_key_from_runner = true` when the runner already exposes
   that environment variable.
+  Before tagging a release, run a probe job on the release runner to verify
+  the variable is nonempty in the job environment without printing its value.
 - Flatpak and winget: `[flatpak].token_secret` and `[winget].token_secret`
   default to `FLATHUB_TOKEN` and `WINGET_PAT`.
 - Announcements: `[release.announce].mastodon_token_secret`,
