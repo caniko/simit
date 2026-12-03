@@ -1,0 +1,44 @@
+{
+  "schema": "simit.ci-findings.v1",
+  "check_id": "rust/unit-compile",
+  "revision": "a1b2c3d400001111222233334444555566667777",
+  "run_id": "run-2002",
+  "attempt": 1,
+  "producer": {
+    "name": "harbor-ci",
+    "version": "0.14.0"
+  },
+  "findings": [
+    {
+      "id": "DEFECT-COMPILE",
+      "check_id": "rust/unit-compile",
+      "fingerprint": "compile/rustc:E0308:src/lib.rs:18",
+      "category": "compile/rustc",
+      "rule": "E0308",
+      "severity": "error",
+      "subject": "pink-raven",
+      "location": {
+        "path": "src/lib.rs",
+        "line": 18,
+        "column": 5
+      },
+      "what_broke": "Type mismatch E0308 in `src/lib.rs:18`: expected `u64`, found `&str`.",
+      "raw_evidence": {
+        "excerpt": "error[E0308]: mismatched types",
+        "log_ref": "logs/unit-tests/rust-unit-compile.log",
+        "exit_code": 101
+      },
+      "diagnosis": {
+        "status": "confirmed",
+        "summary": "Compiler rejected return expression of type `&str` where signature declares `u64`.",
+        "provenance": [
+          "rustc-json:E0308:src/lib.rs:18:5"
+        ]
+      },
+      "suggested_action": {
+        "kind": "heuristic",
+        "summary": "Return a `u64` value or update the function signature in `src/lib.rs:18`."
+      }
+    }
+  ]
+}

@@ -82,6 +82,224 @@ fn commands(root: &Path, name: &str) -> Vec<String> {
 }
 
 #[test]
+fn dependency_gates_precede_nextest_and_doctests_on_the_same_runner() {
+    for runtime in ["cargo", "nix"] {
+        for (platform, setup) in [
+            ("github", ""),
+            ("github", "independent_lanes = true\n"),
+            (
+                "forgejo",
+                "step_runners = { cargo-clippy = 'ubuntu-22.04' }\n",
+            ),
+        ] {
+            let directory = fixture(runtime, false, true);
+            let root = directory.path();
+            let flake_check = if runtime == "nix" && !setup.starts_with("independent_lanes") {
+                "nix_flake_check = true\n"
+            } else {
+                ""
+            };
+            fs::write(
+                root.join("simit.toml"),
+                format!(
+                    "[ci]\nplatform = '{platform}'\nruntime = '{runtime}'\nrunner = 'ubuntu-24.04'\nall_features = true\nwith_audit = true\nwith_deny = true\nwith_nextest = true\n{flake_check}{setup}"
+                ),
+            )
+            .unwrap();
+            let output = common::simit()
+                .current_dir(root)
+                .args(["init", "ci", "--platform", platform])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let yaml =
+                fs::read_to_string(root.join(format!(".{platform}/workflows/ci.yaml"))).unwrap();
+            let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            let jobs = doc["jobs"].as_mapping().unwrap();
+            if setup.starts_with("independent_lanes") {
+                assert!(doc["jobs"]["rust"].is_mapping(), "{yaml}");
+            } else if !setup.is_empty() {
+                assert!(jobs.len() > 1, "{yaml}");
+            }
+            let steps = jobs
+                .values()
+                .map(|job| job["steps"].as_sequence().unwrap())
+                .find(|steps| steps.iter().any(|step| step["name"] == "Test all features"))
+                .unwrap();
+            let position = |name| steps.iter().position(|step| step["name"] == name).unwrap();
+            for name in ["Audit dependencies", "Deny dependency policy"] {
+                assert!(position(name) < position("Test all features"), "{yaml}");
+                if !flake_check.is_empty() {
+                    assert!(position(name) < position("Check flake"), "{yaml}");
+                }
+            }
+            for (name, flags) in [
+                ("Doctests", "--all-features"),
+                ("Doctests no default features", "--no-default-features"),
+            ] {
+                assert!(
+                    steps[position(name)]["run"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(&format!("cargo test --doc {flags}")),
+                    "{yaml}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn split_runner_slow_jobs_depend_on_quality_job() {
+    let directory = fixture("cargo", false, true);
+    let root = directory.path();
+    let output = common::simit()
+        .current_dir(root)
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "forgejo",
+            "--runtime",
+            "cargo",
+            "--runner",
+            "codeberg-small",
+            "--granular",
+            "--with-audit",
+            "--with-deny",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let yaml = fs::read_to_string(root.join(".forgejo/workflows/ci.yaml")).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+    assert!(doc["jobs"]["codeberg-small"]["needs"].is_null(), "{yaml}");
+    assert_eq!(
+        doc["jobs"]["codeberg-medium"]["needs"],
+        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("codeberg-small".to_owned())]),
+        "{yaml}"
+    );
+
+    // Quality on a dedicated runner gates the default test job without a cycle.
+    let split_dir = fixture("cargo", false, true);
+    let split_root = split_dir.path();
+    fs::write(
+        split_root.join("simit.toml"),
+        "[ci]\nplatform = 'forgejo'\nruntime = 'cargo'\nrunner = 'atlas'\nwith_audit = true\nwith_deny = true\nstep_runners = { quality-tools = 'quality' }\n",
+    )
+    .unwrap();
+    let output = common::simit()
+        .current_dir(split_root)
+        .args(["init", "ci", "--platform", "forgejo"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let yaml = fs::read_to_string(split_root.join(".forgejo/workflows/ci.yaml")).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+    assert!(doc["jobs"]["quality"]["needs"].is_null(), "{yaml}");
+    assert_eq!(
+        doc["jobs"]["atlas"]["needs"],
+        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("quality".to_owned())]),
+        "{yaml}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn early_audit_rejects_stale_lockfile_and_resolves_missing_lockfile() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let directory = fixture("cargo", false, false);
+    let root = directory.path();
+    fs::write(
+        root.join("simit.toml"),
+        "[ci]\nplatform = 'github'\nruntime = 'cargo'\nrunner = 'ubuntu-24.04'\nwith_audit = true\n",
+    )
+    .unwrap();
+    let output = common::simit()
+        .current_dir(root)
+        .args(["init", "ci", "--platform", "github"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let yaml = fs::read_to_string(root.join(".github/workflows/ci.yaml")).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+    let audit_run = doc["jobs"]["test"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"] == "Audit dependencies")
+        .unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Generate an initial lockfile, then add a path dependency without updating Cargo.lock.
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let original_lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    fs::create_dir_all(root.join("helper/src")).unwrap();
+    fs::write(root.join("helper/src/lib.rs"), "pub fn added() {}\n").unwrap();
+    fs::write(
+        root.join("helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let mut manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    manifest.push_str("\n[dependencies]\nhelper = { path = \"helper\" }\n");
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    fs::write(root.join("Cargo.lock"), &original_lock).unwrap();
+
+    let stub_bin = root.join("stub-bin");
+    fs::create_dir(&stub_bin).unwrap();
+    let audit_log = root.join("audit.log");
+    let stub = stub_bin.join("cargo-audit");
+    fs::write(
+        &stub,
+        "#!/bin/sh\ngrep -Fq 'name = \"helper\"' Cargo.lock && printf 'audited-helper\\n' > \"$AUDIT_LOG\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(stub_bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    let run_audit = || {
+        Command::new("sh")
+            .current_dir(root)
+            .args(["-eu", "-c", &audit_run])
+            .env("PATH", &path)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("AUDIT_LOG", &audit_log)
+            .output()
+            .unwrap()
+    };
+
+    // Stale Cargo.lock must fail before auditing.
+    let stale = run_audit();
+    assert!(!stale.status.success(), "{stale:?}");
+    assert!(!audit_log.exists());
+
+    // Missing Cargo.lock resolves all workspace/path dependencies before auditing.
+    fs::remove_file(root.join("Cargo.lock")).unwrap();
+    let missing = run_audit();
+    assert!(missing.status.success(), "{missing:?}");
+    assert_eq!(fs::read_to_string(&audit_log).unwrap(), "audited-helper\n");
+
+    // Up-to-date Cargo.lock passes cleanly under --locked.
+    fs::remove_file(&audit_log).unwrap();
+    let current = run_audit();
+    assert!(current.status.success(), "{current:?}");
+    assert_eq!(fs::read_to_string(&audit_log).unwrap(), "audited-helper\n");
+}
+
+#[test]
 fn nix_ci_and_publisher_cover_cli_library_and_the_declared_compiler() {
     for split in [false, true] {
         let directory = fixture("nix", split, true);
@@ -177,7 +395,7 @@ fn nix_format_gate_supports_legacy_shells_and_propagates_formatter_failures() {
         for (name, script) in [
             (
                 "nix",
-                "#!/bin/sh\ncase \"$1\" in\n eval) case \"$*\" in *mainProgram*) printf treefmt;; *) printf '%s' \"$FORMAT_WRAPPER\";; esac; exit \"$EVAL_STATUS\" ;;\n build) printf '%s' \"$FORMAT_WRAPPER\"; exit 0 ;;\n esac\nshift 2\nPATH=\"$FORMAT_BIN\" exec \"$@\"\n",
+                "#!/bin/sh\ncase \"$1\" in\n eval) case \"$*\" in *mainProgram*) printf treefmt;; *) printf '%s' \"$FORMAT_WRAPPER\";; esac; exit \"$EVAL_STATUS\" ;;\n build) printf '%s' \"$FORMAT_WRAPPER\";;\n develop) printf 'nix-develop\\n'; shift 2; exec \"$@\";;\n *) exit 98;;\nesac\n",
             ),
             (
                 "cargo",
@@ -208,7 +426,6 @@ fn nix_format_gate_supports_legacy_shells_and_propagates_formatter_failures() {
                 .current_dir(root)
                 .args(["-c", &gate])
                 .env("PATH", &bin)
-                .env("FORMAT_BIN", &bin)
                 .env("FORMAT_LOG", &log)
                 .env("FORMAT_STATUS", status.to_string())
                 .env("EVAL_STATUS", "0")
@@ -229,13 +446,20 @@ fn nix_format_gate_supports_legacy_shells_and_propagates_formatter_failures() {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+            assert_eq!(
+                output.stdout.as_slice(),
+                if project_wrapper {
+                    &b""[..]
+                } else {
+                    b"nix-develop\n"
+                }
+            );
         }
         let log = root.join("eval-failure.log");
         let output = Command::new("sh")
             .current_dir(root)
             .args(["-c", &gate])
             .env("PATH", &bin)
-            .env("FORMAT_BIN", &bin)
             .env("FORMAT_WRAPPER", "")
             .env("FORMAT_LOG", &log)
             .env("FORMAT_STATUS", "0")
@@ -243,6 +467,7 @@ fn nix_format_gate_supports_legacy_shells_and_propagates_formatter_failures() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(23));
+        assert_eq!(output.stdout, b"");
         assert!(
             !log.exists(),
             "evaluation errors must not silently select Cargo formatting"
@@ -287,7 +512,7 @@ fn nix_format_gate_runs_custom_flake_formatters_and_rejects_worktree_mutation() 
         fs::write(&custom, "#!/bin/sh\nprintf 'crossbow-fmt %s\\n' \"$*\" > \"$FORMAT_LOG\"\n[ \"$#\" -eq 0 ] || exit 97\ncase \"$FORMAT_MUTATION\" in tracked) printf 'changed\\n' >> src/lib.rs;; staged) printf 'changed\\n' >> src/lib.rs; git add src/lib.rs;; untracked) printf 'new\\n' > new-output.txt;; existing-untracked) printf 'changed\\n' >> setup-output.txt;; esac\nexit \"$FORMAT_STATUS\"\n").unwrap();
         fs::set_permissions(&custom, fs::Permissions::from_mode(0o755)).unwrap();
         let nix = bin.join("nix");
-        fs::write(&nix, "#!/bin/sh\ncase \"$1\" in\n eval) case \"$*\" in *mainProgram*) printf '%s' \"$FORMAT_PROGRAM\";; *) printf '%s' \"$FORMAT_WRAPPER\";; esac;;\n build) printf '%s' \"$FORMAT_WRAPPER\";;\n develop) shift 2; PATH=\"$FORMAT_BIN\" exec \"$@\";;\n *) exit 98;;\nesac\n").unwrap();
+        fs::write(&nix, "#!/bin/sh\ncase \"$1\" in\n eval) case \"$*\" in *mainProgram*) printf '%s' \"$FORMAT_PROGRAM\";; *) printf '%s' \"$FORMAT_WRAPPER\";; esac;;\n build) printf '%s' \"$FORMAT_WRAPPER\";;\n develop) echo 'unexpected nix develop' >&2; exit 96;;\n *) exit 98;;\nesac\n").unwrap();
         fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
         // No treefmt or Cargo fallback exists: a declared custom formatter
         // must run, and a missing exported executable must fail explicitly.
@@ -403,7 +628,6 @@ fn nix_format_gate_runs_custom_flake_formatters_and_rejects_worktree_mutation() 
                 .args(["-c", &gate])
                 .current_dir(root)
                 .env("PATH", &bin)
-                .env("FORMAT_BIN", &bin)
                 .env("FORMAT_WRAPPER", &wrapper)
                 .env("FORMAT_PROGRAM", program)
                 .env("FORMAT_LOG", &log)
@@ -530,8 +754,8 @@ fn github_nix_input_transport_works_without_a_runner_ssh_key() {
             "https://github.com/caniko/harbor-rs.git",
         ),
         (
-            "ssh://git@codefloe.com/caniko/cotton.git",
-            "ssh://git@codefloe.com/caniko/cotton.git",
+            "ssh://git@codefloe.com/caniko/example-lib.git",
+            "ssh://git@codefloe.com/caniko/example-lib.git",
         ),
     ] {
         let result = Command::new("git")

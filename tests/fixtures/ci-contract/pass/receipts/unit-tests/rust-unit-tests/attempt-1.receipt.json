@@ -1,0 +1,15 @@
+{
+  "schema": "simit.ci-receipt.v1",
+  "check_id": "rust/unit-tests",
+  "revision": "dc7c34ce11112222333344445555666677778888",
+  "run_id": "run-1001",
+  "attempt": 1,
+  "disposition": "passed",
+  "exit_code": 0,
+  "duration_ms": 24110,
+  "log_ref": "logs/unit-tests/rust-unit-tests.log",
+  "producer": {
+    "name": "harbor-ci",
+    "version": "0.14.0"
+  }
+}

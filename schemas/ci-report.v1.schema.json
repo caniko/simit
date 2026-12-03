@@ -1,0 +1,618 @@
+{
+  "$defs": {
+    "ActionKind": {
+      "description": "Epistemic confidence of a suggested next action.",
+      "oneOf": [
+        {
+          "const": "deterministic",
+          "description": "Exact, mechanically verified fix backed by confirmed provenance.",
+          "type": "string"
+        },
+        {
+          "const": "heuristic",
+          "description": "Best-effort heuristic guidance; operator should verify before applying.",
+          "type": "string"
+        },
+        {
+          "const": "investigate",
+          "description": "Next diagnostic step when root cause is unknown or ambiguous.",
+          "type": "string"
+        }
+      ]
+    },
+    "Attribution": {
+      "additionalProperties": false,
+      "description": "Explicit comparison-baseline provenance for PR attribution.\n\nAbsent in Milestone 1 unless a matching baseline artifact exists; never\nallows a pre-existing required failure to pass silently.",
+      "properties": {
+        "base_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "baseline_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "comparison_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/AttributionStatus"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "AttributionStatus": {
+      "description": "Baseline comparison status for optional PR attribution.",
+      "enum": [
+        "new",
+        "existing",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "CheckAccounting": {
+      "additionalProperties": false,
+      "description": "Complete accounting record for one declared check in the final report.",
+      "properties": {
+        "blocked_by": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "check_id": {
+          "type": "string"
+        },
+        "disposition": {
+          "$ref": "#/$defs/Disposition"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exit_code": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "finding_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lane": {
+          "type": "string"
+        },
+        "manifest_applicable": {
+          "type": "boolean"
+        },
+        "native_job_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeJobStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "not_applicable_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "not_applicable_rule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "receipt_valid": {
+          "type": "boolean"
+        },
+        "reconciliation_errors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "required": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "check_id",
+        "lane",
+        "required",
+        "manifest_applicable",
+        "disposition",
+        "receipt_valid",
+        "finding_count"
+      ],
+      "type": "object"
+    },
+    "Diagnosis": {
+      "additionalProperties": false,
+      "description": "Evidence-backed diagnosis attached to a finding.",
+      "properties": {
+        "provenance": {
+          "description": "Explicit provenance references (compiler codes, catalog queries, checksum diffs).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/DiagnosisStatus"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "DiagnosisStatus": {
+      "description": "Epistemic confidence of a finding's diagnosis.\n\nKeeps observation strictly separate from hypothesis.",
+      "oneOf": [
+        {
+          "const": "confirmed",
+          "description": "Proven by deterministic tool/catalog evidence recorded in `provenance`.",
+          "type": "string"
+        },
+        {
+          "const": "suspected",
+          "description": "Plausible inference from correlated evidence; not deterministically proven.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Failure observed without an established root cause.",
+          "type": "string"
+        }
+      ]
+    },
+    "Disposition": {
+      "description": "Terminal disposition for every declared check.",
+      "enum": [
+        "passed",
+        "failed",
+        "blocked",
+        "cancelled",
+        "timed_out",
+        "infrastructure_error",
+        "not_applicable"
+      ],
+      "type": "string"
+    },
+    "Evidence": {
+      "additionalProperties": false,
+      "description": "Bounded raw evidence backing an observation.",
+      "properties": {
+        "excerpt": {
+          "type": "string"
+        },
+        "exit_code": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "log_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sqlstate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "excerpt"
+      ],
+      "type": "object"
+    },
+    "Finding": {
+      "additionalProperties": false,
+      "description": "One structured diagnostic finding.",
+      "properties": {
+        "attribution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Attribution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blocked_by": {
+          "description": "Confirmed prerequisite check IDs blocking this subject, if any.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "category": {
+          "description": "Hierarchical category (e.g. `lint/clippy`, `database/grants`, `ci/reporting`).",
+          "type": "string"
+        },
+        "check_id": {
+          "description": "Check ID that emitted this finding.",
+          "type": "string"
+        },
+        "diagnosis": {
+          "$ref": "#/$defs/Diagnosis"
+        },
+        "fingerprint": {
+          "description": "Deterministic key used to merge exact duplicate observations in display.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Optional stable defect/assertion ID (used for deterministic verification).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Location"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "raw_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "related_fingerprints": {
+          "description": "Suspected related finding fingerprints (presentation link only).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rule": {
+          "description": "Specific rule or error code (e.g. `clippy::unwrap_used`, `sqlstate.23502`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "subject": {
+          "description": "Affected crate, test, migration, table, role, or derivation.",
+          "type": "string"
+        },
+        "suggested_action": {
+          "$ref": "#/$defs/SuggestedAction"
+        },
+        "what_broke": {
+          "description": "Observable factual description of what broke (no speculation).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "check_id",
+        "fingerprint",
+        "category",
+        "severity",
+        "subject",
+        "what_broke",
+        "raw_evidence",
+        "diagnosis",
+        "suggested_action"
+      ],
+      "type": "object"
+    },
+    "GroupedFinding": {
+      "additionalProperties": false,
+      "description": "Conservative 3-level presentation group (never alters qualification verdict).",
+      "properties": {
+        "blocks_checks": {
+          "description": "Level 2 inverse: check IDs confirmed blocked by this finding's check.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "category": {
+          "type": "string"
+        },
+        "confirmed_blocked_by": {
+          "description": "Level 2: confirmed `blocked_by` prerequisite check IDs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "diagnosis_status": {
+          "$ref": "#/$defs/DiagnosisStatus"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "occurrence_count": {
+          "description": "Level 1: exact duplicate occurrences merged in display.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "occurrences": {
+          "items": {
+            "$ref": "#/$defs/OccurrenceRef"
+          },
+          "type": "array"
+        },
+        "primary": {
+          "$ref": "#/$defs/Finding"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "suspected_related_fingerprints": {
+          "description": "Level 3: suspected related fingerprints (linked without claiming shared cause).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "category",
+        "severity",
+        "diagnosis_status",
+        "primary",
+        "occurrence_count",
+        "occurrences"
+      ],
+      "type": "object"
+    },
+    "Location": {
+      "additionalProperties": false,
+      "description": "Source or catalog location of a finding.",
+      "properties": {
+        "column": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "NativeJobStatus": {
+      "description": "Native CI provider job status fed into reconciliation alongside receipts.",
+      "enum": [
+        "passed",
+        "failed",
+        "cancelled",
+        "timed_out",
+        "skipped",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "OccurrenceRef": {
+      "additionalProperties": false,
+      "description": "Reference to one raw occurrence inside `ReconciledReport::raw_findings`.",
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "raw_index": {
+          "description": "Index into `ReconciledReport::raw_findings`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "raw_index",
+        "check_id",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "QualificationVerdict": {
+      "description": "Overall qualification verdict of a reconciled single-pass run.",
+      "oneOf": [
+        {
+          "const": "passed",
+          "description": "Every required, applicable check has valid success evidence.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "All required checks produced valid evidence, and at least one failed.",
+          "type": "string"
+        },
+        {
+          "const": "incomplete",
+          "description": "Qualification is incomplete (missing/malformed/stale/wrong-revision receipt,\ncancelled/timed-out/blocked required check, or artifact upload failure).",
+          "type": "string"
+        }
+      ]
+    },
+    "RunIdentity": {
+      "additionalProperties": false,
+      "description": "Identity of a single CI qualification run and attempt.",
+      "properties": {
+        "attempt": {
+          "description": "1-indexed attempt number within `run_id`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "base_revision": {
+          "description": "Optional base revision when an explicit comparison baseline exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "description": "Trigger event (`pull_request`, `push`, `manual`, `local`, etc.).",
+          "type": "string"
+        },
+        "profile": {
+          "description": "Declared execution profile (e.g. `pr-default`, `trunk`, `local`).",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Exact 40-character lowercase hex Git commit SHA under qualification.",
+          "type": "string"
+        },
+        "run_id": {
+          "description": "Provider or local run identifier (non-empty).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision",
+        "run_id",
+        "attempt",
+        "event",
+        "profile"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "description": "Finding severity level.",
+      "enum": [
+        "error",
+        "warning",
+        "info"
+      ],
+      "type": "string"
+    },
+    "SuggestedAction": {
+      "additionalProperties": false,
+      "description": "Actionable next step attached to a finding.",
+      "properties": {
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ActionKind"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "summary"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Complete reconciled single-pass qualification report (`simit.ci-report.v1`).",
+  "properties": {
+    "accounting": {
+      "items": {
+        "$ref": "#/$defs/CheckAccounting"
+      },
+      "type": "array"
+    },
+    "gate_exit_code": {
+      "format": "int32",
+      "type": "integer"
+    },
+    "grouped_findings": {
+      "description": "Conservative 3-level display grouping derived solely from `raw_findings` and `accounting`.",
+      "items": {
+        "$ref": "#/$defs/GroupedFinding"
+      },
+      "type": "array"
+    },
+    "raw_findings": {
+      "description": "Every raw finding (including reconciliation findings) preserved verbatim.",
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "type": "array"
+    },
+    "run": {
+      "$ref": "#/$defs/RunIdentity"
+    },
+    "schema": {
+      "type": "string"
+    },
+    "verdict": {
+      "$ref": "#/$defs/QualificationVerdict"
+    }
+  },
+  "required": [
+    "schema",
+    "run",
+    "verdict",
+    "gate_exit_code",
+    "accounting",
+    "raw_findings",
+    "grouped_findings"
+  ],
+  "title": "ReconciledReport",
+  "type": "object"
+}

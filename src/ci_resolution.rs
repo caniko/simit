@@ -636,6 +636,7 @@ impl ResolvedCiInputs {
             with_nix_cargo_cache: self.with_nix_cargo_cache,
             nix_flake_check: self.nix_flake_check,
             independent_lanes: cfg.ci.independent_lanes,
+            single_pass: cfg.ci.single_pass,
             separate_events: cfg.ci.separate_events,
             push_branches: cfg.ci.push_branches.clone(),
             with_msrv: self.with_msrv,
