@@ -9,6 +9,18 @@ use crate::config::{FlakeBackend, FlakeComponent, FlakeConfig};
 use crate::project::{GeneratedFile, Languages};
 use crate::python;
 
+mod harbor_contract;
+
+pub use harbor_contract::{
+    HARBOR_CONTRACT_JSON, HARBOR_CONTRACT_SCHEMA_JSON, HARBOR_GITLINK_REV, HARBOR_REF,
+    HarborBreakingChange, HarborCiIntegrationContract, HarborCompatibilityPolicy,
+    HarborComponentCatalog, HarborContract, HarborContractProfiles, HarborContractVersion,
+    HarborDeprecationWindow, HarborFetchRequirements, HarborFlakeAudit, HarborFormatterContract,
+    HarborInputAudit, HarborPrerequisite, HarborProfile, HarborPythonToolchain,
+    HarborRustToolchain, HarborToolchains, audit_flake_harbor_contract, audit_harbor_input_url,
+    harbor_contract, upgrade_harbor_input, validate_contract, validate_harbor_input_for_version,
+};
+
 /// Current canix Attic public key. Do NOT replace with the stale `uqr0...` key.
 pub const CANIX_CACHE_KEY: &str = "canix:lPzPzKrmYqW5Rxa5r0uQWvCqD3S5nx0h2eCy7XD5JM8=";
 /// Public binary cache served by the canix Attic instance.
@@ -96,9 +108,29 @@ pub fn files_with_components(
     audit_tools: AuditTools,
     components: &[FlakeComponent],
 ) -> Vec<GeneratedFile> {
+    files_with_components_for_contract(
+        languages,
+        rust_edition,
+        rust_version,
+        cross_targets,
+        audit_tools,
+        components,
+        HarborContractVersion::V1Inline,
+    )
+}
+
+pub fn files_with_components_for_contract(
+    languages: &Languages,
+    rust_edition: &str,
+    rust_version: Option<&str>,
+    cross_targets: Option<&[FlakeTargetArg]>,
+    audit_tools: AuditTools,
+    components: &[FlakeComponent],
+    contract: HarborContractVersion,
+) -> Vec<GeneratedFile> {
     let flake_content = match cross_targets {
-        Some(targets) => cross_template_with_msrv(targets, audit_tools, rust_version),
-        None => template(audit_tools, rust_version),
+        Some(targets) => cross_template_with_msrv(targets, audit_tools, rust_version, contract),
+        None => template(audit_tools, rust_version, contract),
     };
     let mut files = vec![
         GeneratedFile {
@@ -145,10 +177,24 @@ pub fn python_files(
     project: &python::Project,
     components: &[FlakeComponent],
 ) -> Vec<GeneratedFile> {
+    python_files_for_contract(
+        languages,
+        project,
+        components,
+        HarborContractVersion::V1Inline,
+    )
+}
+
+pub fn python_files_for_contract(
+    languages: &Languages,
+    project: &python::Project,
+    components: &[FlakeComponent],
+    contract: HarborContractVersion,
+) -> Vec<GeneratedFile> {
     vec![
         GeneratedFile {
             relative_path: PathBuf::from("flake.nix"),
-            content: python_template(project),
+            content: python_template(project, contract),
         },
         GeneratedFile {
             relative_path: PathBuf::from("nix/treefmt.nix"),
@@ -544,10 +590,12 @@ pub fn has_required_wiring(content: &str) -> bool {
 }
 
 pub fn has_required_wiring_with_audit_tools(content: &str, audit_tools: AuditTools) -> bool {
-    let has_treefmt_input =
-        content.contains("treefmt-nix.url") || content.contains("treefmt-nix = {");
-    let has_git_hooks_input =
-        content.contains("git-hooks.url") || content.contains("git-hooks = {");
+    let has_treefmt_input = content.contains("treefmt-nix.url")
+        || content.contains("treefmt-nix = {")
+        || content.contains("treefmt-nix.follows");
+    let has_git_hooks_input = content.contains("git-hooks.url")
+        || content.contains("git-hooks = {")
+        || content.contains("git-hooks.follows");
     has_treefmt_input
         && has_git_hooks_input
         && [
@@ -1304,19 +1352,40 @@ fn msrv_shell(rust_version: Option<&str>, attribute: &str) -> String {
     )
 }
 
-fn template(audit_tools: AuditTools, rust_version: Option<&str>) -> String {
-    let mut content = r#"{
-  description = "Rust project";
-
-  inputs = {
-    harbor.url = "git+https://github.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev=@@HARBOR_REV@@";
+fn template(
+    audit_tools: AuditTools,
+    rust_version: Option<&str>,
+    contract: HarborContractVersion,
+) -> String {
+    let harbor_url = contract.input_url();
+    let inputs_block = match contract {
+        HarborContractVersion::V1Inline => format!(
+            r#"  inputs = {{
+    harbor.url = "{harbor_url}";
     nixpkgs.follows = "harbor/nixpkgs";
     rust-overlay.follows = "harbor/rust-overlay";
     crane.follows = "harbor/crane";
     flake-utils.url = "github:numtide/flake-utils";
     treefmt-nix.url = "github:numtide/treefmt-nix";
     git-hooks.url = "github:cachix/git-hooks.nix";
-  };
+  }};"#
+        ),
+        HarborContractVersion::V2Gitlink => format!(
+            r#"  inputs = {{
+    harbor.url = "{harbor_url}";
+    nixpkgs.follows = "harbor/nixpkgs";
+    rust-overlay.follows = "harbor/rust-overlay";
+    crane.follows = "harbor/crane";
+    flake-utils.follows = "harbor/flake-utils";
+    treefmt-nix.follows = "harbor/treefmt-nix";
+    git-hooks.follows = "harbor/git-hooks";
+  }};"#
+        ),
+    };
+    let mut content = r#"{
+  description = "Rust project";
+
+@@INPUTS_BLOCK@@
 
   outputs = {
     self,
@@ -1513,7 +1582,7 @@ fn template(audit_tools: AuditTools, rust_version: Option<&str>) -> String {
 
 "#
     .to_owned();
-    content = content.replace("@@HARBOR_REV@@", HARBOR_REV);
+    content = content.replace("@@INPUTS_BLOCK@@", &inputs_block);
     content = content.replace(DEVSHELL_PACKAGES_MARKER, DEVSHELL_PACKAGES);
     content = content.replace(
         "@@MSRV_SHELL@@",
@@ -1523,7 +1592,7 @@ fn template(audit_tools: AuditTools, rust_version: Option<&str>) -> String {
     content
 }
 
-fn python_template(project: &python::Project) -> String {
+fn python_template(project: &python::Project, contract: HarborContractVersion) -> String {
     let package_name = format!("{}-cpu", project.name);
     let env_name = format!("{}-cpu-env", project.name);
     let scripts = if project.scripts.is_empty() {
@@ -1557,21 +1626,37 @@ fn python_template(project: &python::Project) -> String {
         .first()
         .map_or(project.name.as_str(), String::as_str);
 
-    format!(
-        r#"{{
-  description = "{name}: Python uv project";
-{python_comment}
-  inputs = {{
+    let harbor_url = contract.input_url();
+    let inputs_block = match contract {
+        HarborContractVersion::V1Inline => format!(
+            r#"  inputs = {{
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     harbor = {{
-      url = "git+https://github.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev={harbor_rev}";
+      url = "{harbor_url}";
       inputs.nixpkgs.follows = "nixpkgs";
     }};
 
     treefmt-nix.url = "github:numtide/treefmt-nix";
     git-hooks.url = "github:cachix/git-hooks.nix";
-  }};
+  }};"#
+        ),
+        HarborContractVersion::V2Gitlink => format!(
+            r#"  inputs = {{
+    harbor.url = "{harbor_url}";
+    nixpkgs.follows = "harbor/nixpkgs";
+    nixpkgs-darwin.follows = "harbor/nixpkgs-darwin";
+    treefmt-nix.follows = "harbor/treefmt-nix";
+    git-hooks.follows = "harbor/git-hooks";
+  }};"#
+        ),
+    };
+
+    format!(
+        r#"{{
+  description = "{name}: Python uv project";
+{python_comment}
+{inputs_block}
 
   outputs = {{
     self,
@@ -1726,7 +1811,7 @@ fn python_template(project: &python::Project) -> String {
         env_name = env_name,
         scripts = scripts,
         first_script = first_script,
-        harbor_rev = HARBOR_REV,
+        inputs_block = inputs_block,
     )
 }
 
@@ -1771,32 +1856,30 @@ fn cross_default_attr(targets: &[FlakeTargetArg]) -> String {
 /// Render an rs-harbor-based multi-target flake that builds the requested cross
 /// targets through `rs-harbor.lib.mkCrossPackages`.
 pub fn cross_template(targets: &[FlakeTargetArg], audit_tools: AuditTools) -> String {
-    cross_template_with_msrv(targets, audit_tools, None)
+    cross_template_for_contract(targets, audit_tools, HarborContractVersion::V1Inline)
+}
+
+pub fn cross_template_for_contract(
+    targets: &[FlakeTargetArg],
+    audit_tools: AuditTools,
+    contract: HarborContractVersion,
+) -> String {
+    cross_template_with_msrv(targets, audit_tools, None, contract)
 }
 
 fn cross_template_with_msrv(
     targets: &[FlakeTargetArg],
     audit_tools: AuditTools,
     rust_version: Option<&str>,
+    contract: HarborContractVersion,
 ) -> String {
     let target_list = cross_target_list(targets);
     let default_attr = cross_default_attr(targets);
-    let mut content = format!(
-        r#"{{
-  description = "Rust project";
-
-  # Advertise the canix Attic cache so cross builds substitute prebuilt
-  # toolchains and cross artifacts instead of rebuilding them locally.
-  nixConfig = {{
-    extra-substituters = ["{CANIX_CACHE_URL}"];
-    extra-trusted-public-keys = [
-      "{CANIX_CACHE_KEY}"
-      "{NIXOS_CACHE_KEY}"
-    ];
-  }};
-
-  inputs = {{
-    harbor.url = "git+https://github.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev={HARBOR_REV}";
+    let harbor_url = contract.input_url();
+    let inputs_block = match contract {
+        HarborContractVersion::V1Inline => format!(
+            r#"  inputs = {{
+    harbor.url = "{harbor_url}";
 
     nixpkgs.follows = "harbor/nixpkgs";
     rust-overlay.follows = "harbor/rust-overlay";
@@ -1811,7 +1894,36 @@ fn cross_template_with_msrv(
       url = "github:cachix/git-hooks.nix";
       inputs.nixpkgs.follows = "nixpkgs";
     }};
+  }};"#
+        ),
+        HarborContractVersion::V2Gitlink => format!(
+            r#"  inputs = {{
+    harbor.url = "{harbor_url}";
+
+    nixpkgs.follows = "harbor/nixpkgs";
+    rust-overlay.follows = "harbor/rust-overlay";
+    crane.follows = "harbor/crane";
+    flake-utils.follows = "harbor/flake-utils";
+    treefmt-nix.follows = "harbor/treefmt-nix";
+    git-hooks.follows = "harbor/git-hooks";
+  }};"#
+        ),
+    };
+    let mut content = format!(
+        r#"{{
+  description = "Rust project";
+
+  # Advertise the canix Attic cache so cross builds substitute prebuilt
+  # toolchains and cross artifacts instead of rebuilding them locally.
+  nixConfig = {{
+    extra-substituters = ["{CANIX_CACHE_URL}"];
+    extra-trusted-public-keys = [
+      "{CANIX_CACHE_KEY}"
+      "{NIXOS_CACHE_KEY}"
+    ];
   }};
+
+{inputs_block}
 
   outputs = {{
     self,
@@ -2771,6 +2883,7 @@ mod tests {
                 pyo3: false,
             },
             None,
+            HarborContractVersion::V1Inline,
         );
         // Every generated Rust flake consumes the canonical rs-harbor cache
         // contract, while the single-target path remains non-cross.
