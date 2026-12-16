@@ -17,6 +17,7 @@ use crate::cli::{
     ProjectsRegenerateArgs, ProjectsScanArgs, ProjectsShowArgs, ProjectsSort,
 };
 use crate::commands::init_ci;
+use crate::ci_audit::{self, AuditFinding, AuditProject, AuditReport};
 use crate::registry::{
     self, DiscoverOptions, DiscoverReport, FeatureStatus, ProjectEntry, Registry,
 };
@@ -186,29 +187,6 @@ struct ProjectRecord<'a> {
     features: &'a BTreeMap<String, FeatureStatus>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AuditReport {
-    schema_version: u32,
-    generator_version: &'static str,
-    projects: Vec<AuditProject>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AuditProject {
-    path: Utf8PathBuf,
-    name: Option<String>,
-    applicable: bool,
-    provider: Option<&'static str>,
-    ci_status: FeatureStatus,
-    platform: Option<String>,
-    changed_files: Vec<String>,
-    missing_files: Vec<String>,
-    extra_generated_files: Vec<String>,
-    regenerate_command: Option<String>,
-    errors: Vec<String>,
-}
 
 fn list(args: &ProjectsListArgs) -> Result<()> {
     let registry = registry::load()?;
@@ -370,6 +348,7 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
             || path.join("pyproject.toml").is_file()
             || path.join("uv.lock").is_file()
             || path.join("flake.nix").is_file();
+        let forge = ci_audit::resolve_forge_identity(path.as_std_path());
         let mut project = AuditProject {
             path: path.clone(),
             name: None,
@@ -377,9 +356,11 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
             provider: None,
             ci_status: FeatureStatus::Absent,
             platform: None,
+            forge,
             changed_files: Vec::new(),
             missing_files: Vec::new(),
             extra_generated_files: Vec::new(),
+            findings: Vec::new(),
             regenerate_command: None,
             errors: Vec::new(),
         };
@@ -389,8 +370,11 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
             match registry::audit_ci(path.as_std_path()) {
                 Ok(ci) => {
                     project.ci_status = ci.status;
-                    project.provider = ci.provider.map(super::super::cli::CiProvider::as_str);
+                    project.provider = ci
+                        .provider
+                        .map(|provider| provider.as_str().to_owned());
                     project.platform = ci.platform;
+                    project.forge = ci.forge;
                     project.changed_files = ci
                         .changed_files
                         .into_iter()
@@ -406,23 +390,40 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
                         .into_iter()
                         .map(|file| file.display().to_string())
                         .collect();
-                    match init_ci::project_regeneration_command(path.as_std_path()) {
-                        Ok(command) => project.regenerate_command = command,
-                        Err(err) => {
-                            project.errors.push(format!("{err:#}"));
-                            tool_errors += 1;
+                    project.findings = ci.findings;
+                    if !matches!(
+                        project.ci_status,
+                        FeatureStatus::HandRolled | FeatureStatus::Absent
+                    ) {
+                        match init_ci::project_regeneration_command(path.as_std_path()) {
+                            Ok(command) => project.regenerate_command = command,
+                            Err(err) => {
+                                project.errors.push(format!("{err:#}"));
+                                tool_errors += 1;
+                            }
                         }
                     }
                 }
                 Err(err) => {
+                    let structured = registry::audit_ci_with_findings(path.as_std_path());
                     project.ci_status = FeatureStatus::Drift;
+                    project.forge = structured.forge;
+                    project.findings = structured.findings;
                     project.errors.push(format!("{err:#}"));
                     tool_errors += 1;
                 }
             }
+        } else if let Ok(workflows) = registry::collect_workflow_files(path.as_std_path()) {
+            project.findings = ci_audit::validate_workflows(&workflows);
         }
 
-        if project.applicable && project.ci_status != FeatureStatus::Managed {
+        let has_invalid_workflow = project
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, AuditFinding::InvalidWorkflow { .. }));
+        if (project.applicable && project.ci_status != FeatureStatus::Managed)
+            || has_invalid_workflow
+        {
             attention += 1;
         }
         projects.push(project);
@@ -433,14 +434,14 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&AuditReport {
                 schema_version: 1,
-                generator_version: env!("CARGO_PKG_VERSION"),
+                generator_version: env!("CARGO_PKG_VERSION").to_owned(),
                 projects,
             })?
         );
     } else {
         for project in &projects {
             let status = status_label(project.ci_status);
-            let target = match (project.provider, &project.platform) {
+            let target = match (&project.provider, &project.platform) {
                 (Some(provider), Some(platform)) => format!(" [{provider}/{platform}]"),
                 (Some(provider), None) => format!(" [{provider}]"),
                 _ => String::new(),
@@ -463,12 +464,21 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
                     project.extra_generated_files.join(", ")
                 );
             }
+            for finding in &project.findings {
+                if matches!(
+                    finding,
+                    AuditFinding::InvalidWorkflow { .. }
+                        | AuditFinding::UnsupportedConfig { .. }
+                        | AuditFinding::ForgeMismatch { .. }
+                ) {
+                    println!("  {}: {}", finding.kind(), finding.display_summary());
+                }
+            }
             if let Some(command) = &project.regenerate_command {
                 println!("  regenerate: {command}");
             }
         }
     }
-
     if tool_errors > 0 {
         Err(CommandExit::new(
             2,

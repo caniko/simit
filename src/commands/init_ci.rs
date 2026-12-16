@@ -2292,7 +2292,35 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
         (true, true) => {
             let cfg = ProjectConfig::load(workspace_root)?;
             if cfg.ci.workflow_templates.is_empty() {
-                return Ok(None);
+                if !crate::ci_audit::has_explicit_ci_config(&cfg) {
+                    return Ok(None);
+                }
+                let provider = cfg.ci.provider.unwrap_or(CiProvider::Actions);
+                if provider == CiProvider::Crow {
+                    let format = if cfg.ci.crow.format == CrowWorkflowFormat::Jsonnet {
+                        " --crow-format jsonnet"
+                    } else {
+                        ""
+                    };
+                    return Ok(Some(format!("simit init ci --ci-provider crow{format}")));
+                }
+                let platform = cfg
+                    .ci
+                    .platform
+                    .or_else(|| {
+                        crate::ci_audit::resolve_forge_identity(workspace_root)
+                            .and_then(|identity| identity.forge.as_platform())
+                    })
+                    .unwrap_or(Platform::Forgejo);
+                let mut command = format!("simit init ci --platform {}", platform.as_str());
+                if let Some(runtime) = cfg.ci.runtime {
+                    let runtime = match runtime {
+                        Runtime::Cargo => "cargo",
+                        Runtime::Nix => "nix",
+                    };
+                    write!(command, " --runtime {runtime}").expect("write");
+                }
+                return Ok(Some(command));
             }
             crate::render::workflow_templates::validate_config(&cfg.ci)?;
             // Template bodies stay outside option inference. Their declared

@@ -16,6 +16,8 @@ pub mod cancellation;
 pub mod cargo;
 /// Keep a Changelog file helpers.
 pub mod changelog;
+/// Structured CI audit diagnostics, workflow YAML validation, and forge identity.
+pub mod ci_audit;
 /// Shared CI option resolution for generation and drift detection.
 pub mod ci_resolution;
 /// Versioned grouped CI execution, separate from rendering and qualification authority.
