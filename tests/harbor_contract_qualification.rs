@@ -488,6 +488,33 @@ fn templates_preserve_v1_inline_default_and_guard_v2_gitlink_upgrade_path() {
     assert!(upgraded.contains("&submodules=1"));
     assert!(upgraded.contains(HARBOR_GITLINK_REV));
     assert!(audit_flake_harbor_contract(&upgraded).is_valid());
+
+    // Upgrade guard replaces the parsed inputs.harbor.url AST range rather than earlier
+    // matching strings in comments or other inputs.
+    let old_url = HarborContractVersion::V1Inline.input_url();
+    let with_comment_and_other_input = format!(
+        r#"{{
+  # Historical pin: "{old_url}"
+  inputs = {{
+    legacy_mirror.url = "{old_url}";
+    harbor.url = "{old_url}";
+  }};
+  outputs = _: {{}};
+}}
+"#
+    );
+    let upgraded_scoped = upgrade_harbor_input(
+        &with_comment_and_other_input,
+        HarborContractVersion::V2Gitlink,
+    )
+    .expect("upgrade must update inputs.harbor.url even when old URL appears earlier");
+    assert!(upgraded_scoped.contains(&format!("# Historical pin: \"{old_url}\"")));
+    assert!(upgraded_scoped.contains(&format!("legacy_mirror.url = \"{old_url}\";")));
+    assert!(upgraded_scoped.contains(&format!(
+        "harbor.url = \"{}\";",
+        HarborContractVersion::V2Gitlink.input_url()
+    )));
+    assert!(audit_flake_harbor_contract(&upgraded_scoped).is_valid());
 }
 
 #[test]
@@ -728,12 +755,24 @@ fn clean_checkout_templates_parse_and_evaluate_against_contracted_harbor_revisio
     }
 
     // Evaluate V2Gitlink Python clean checkout against contracted Harbor superproject rev.
-    for attr in [
-        format!("packages.{system}.default.drvPath"),
+    let contract = harbor_contract();
+    let mut py_v2_attrs = vec![
         format!("formatter.{system}.drvPath"),
-        format!("checks.{system}.formatting.drvPath"),
         format!("devShells.{system}.default.drvPath"),
-    ] {
+    ];
+    if contract
+        .profiles
+        .v2_gitlink
+        .toolchains
+        .python
+        .package_systems
+        .iter()
+        .any(|s| s == system)
+    {
+        py_v2_attrs.push(format!("packages.{system}.default.drvPath"));
+        py_v2_attrs.push(format!("checks.{system}.formatting.drvPath"));
+    }
+    for attr in py_v2_attrs {
         let out = nix_eval_attr(py_v2.path(), &attr, &[]);
         assert!(
             out.status.success(),
@@ -742,7 +781,6 @@ fn clean_checkout_templates_parse_and_evaluate_against_contracted_harbor_revisio
         );
         assert_drv_path("Python v2", &attr, &out.stdout);
     }
-
     // Verify V2Gitlink Python devShells system set matches the 4 contracted Harbor systems.
     let systems_out = Command::new("nix")
         .args([
@@ -789,11 +827,22 @@ fn clean_checkout_templates_parse_and_evaluate_against_contracted_harbor_revisio
     }
 
     // Evaluate V1Inline Python clean checkout against contracted legacy inline rev.
-    for attr in [
-        format!("packages.{system}.default.drvPath"),
+    let mut py_v1_attrs = vec![
         format!("formatter.{system}.drvPath"),
         format!("devShells.{system}.default.drvPath"),
-    ] {
+    ];
+    if contract
+        .profiles
+        .v1_inline
+        .toolchains
+        .python
+        .package_systems
+        .iter()
+        .any(|s| s == system)
+    {
+        py_v1_attrs.push(format!("packages.{system}.default.drvPath"));
+    }
+    for attr in py_v1_attrs {
         let out = nix_eval_attr(py_v1.path(), &attr, &[]);
         assert!(
             out.status.success(),

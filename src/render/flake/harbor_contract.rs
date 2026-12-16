@@ -592,23 +592,17 @@ pub fn audit_flake_harbor_contract(flake_content: &str) -> HarborFlakeAudit {
 /// Upgrade a flake's Harbor input declaration to the target contract profile
 /// without silently omitting `&submodules=1`.
 pub fn upgrade_harbor_input(flake_content: &str, target: HarborContractVersion) -> Result<String> {
-    let urls = extract_harbor_input_urls(flake_content);
-    if urls.is_empty() {
+    let mut occurrences = extract_harbor_input_url_occurrences(flake_content);
+    if occurrences.is_empty() {
         bail!("cannot upgrade Harbor input: no `inputs.harbor` URL found in flake.nix");
     }
-    let target_url = target.input_url();
+    let replacement = format!("\"{}\"", target.input_url());
+    // Replace parsed AST URL ranges from end to start so earlier byte offsets stay valid
+    // and matching text in comments or unrelated inputs is never touched.
+    occurrences.sort_by_key(|occ| std::cmp::Reverse(occ.range.start));
     let mut updated = flake_content.to_owned();
-    let mut replaced = false;
-    for url in &urls {
-        let quoted = format!("\"{url}\"");
-        let replacement = format!("\"{target_url}\"");
-        if updated.contains(&quoted) {
-            updated = updated.replacen(&quoted, &replacement, 1);
-            replaced = true;
-        }
-    }
-    if !replaced {
-        bail!("cannot upgrade Harbor input: failed to locate exact quoted URL literal");
+    for occ in occurrences {
+        updated.replace_range(occ.range, &replacement);
     }
     // Validate the resulting flake against the requested target profile so an
     // upgrade can never produce a broken gitlink URL without `&submodules=1`.
@@ -619,9 +613,21 @@ pub fn upgrade_harbor_input(flake_content: &str, target: HarborContractVersion) 
     Ok(updated)
 }
 
+struct HarborUrlOccurrence {
+    url: String,
+    range: std::ops::Range<usize>,
+}
+
 /// Extract string-literal URLs assigned to `inputs.harbor.url` or
 /// `inputs.harbor = { url = "..."; }` using `rnix` AST parsing.
 pub(super) fn extract_harbor_input_urls(flake_content: &str) -> Vec<String> {
+    extract_harbor_input_url_occurrences(flake_content)
+        .into_iter()
+        .map(|occ| occ.url)
+        .collect()
+}
+
+fn extract_harbor_input_url_occurrences(flake_content: &str) -> Vec<HarborUrlOccurrence> {
     let parsed = rnix::Root::parse(flake_content);
     let Some(root_expr) = parsed.tree().expr().and_then(unparen) else {
         return Vec::new();
@@ -633,8 +639,7 @@ pub(super) fn extract_harbor_input_urls(flake_content: &str) -> Vec<String> {
     collect_harbor_urls_from_root(&root_set, &mut urls);
     urls
 }
-
-fn collect_harbor_urls_from_root(root_set: &AttrSet, urls: &mut Vec<String>) {
+fn collect_harbor_urls_from_root(root_set: &AttrSet, urls: &mut Vec<HarborUrlOccurrence>) {
     for entry in root_set.entries() {
         let Entry::AttrpathValue(value) = entry else {
             continue;
@@ -667,8 +672,8 @@ fn collect_harbor_urls_from_root(root_set: &AttrSet, urls: &mut Vec<String>) {
             [inputs_key, harbor_key, url_key]
                 if inputs_key == "inputs" && harbor_key == "harbor" && url_key == "url" =>
             {
-                if let Some(url) = string_literal(&expr) {
-                    urls.push(url);
+                if let Some(occ) = string_literal_occurrence(&expr) {
+                    urls.push(occ);
                 }
             }
             _ => {}
@@ -676,7 +681,7 @@ fn collect_harbor_urls_from_root(root_set: &AttrSet, urls: &mut Vec<String>) {
     }
 }
 
-fn collect_harbor_urls_from_inputs(inputs_set: &AttrSet, urls: &mut Vec<String>) {
+fn collect_harbor_urls_from_inputs(inputs_set: &AttrSet, urls: &mut Vec<HarborUrlOccurrence>) {
     for entry in inputs_set.entries() {
         let Entry::AttrpathValue(value) = entry else {
             continue;
@@ -702,8 +707,8 @@ fn collect_harbor_urls_from_inputs(inputs_set: &AttrSet, urls: &mut Vec<String>)
                 }
             }
             [harbor_key, url_key] if harbor_key == "harbor" && url_key == "url" => {
-                if let Some(url) = string_literal(&expr) {
-                    urls.push(url);
+                if let Some(occ) = string_literal_occurrence(&expr) {
+                    urls.push(occ);
                 }
             }
             _ => {}
@@ -711,7 +716,7 @@ fn collect_harbor_urls_from_inputs(inputs_set: &AttrSet, urls: &mut Vec<String>)
     }
 }
 
-fn collect_url_from_harbor_set(harbor_set: &AttrSet, urls: &mut Vec<String>) {
+fn collect_url_from_harbor_set(harbor_set: &AttrSet, urls: &mut Vec<HarborUrlOccurrence>) {
     for entry in harbor_set.entries() {
         let Entry::AttrpathValue(value) = entry else {
             continue;
@@ -726,11 +731,22 @@ fn collect_url_from_harbor_set(harbor_set: &AttrSet, urls: &mut Vec<String>) {
         if ident.to_string() == "url"
             && attrs.next().is_none()
             && let Some(expr) = value.value().and_then(unparen)
-            && let Some(url) = string_literal(&expr)
+            && let Some(occ) = string_literal_occurrence(&expr)
         {
-            urls.push(url);
+            urls.push(occ);
         }
     }
+}
+
+fn string_literal_occurrence(expr: &Expr) -> Option<HarborUrlOccurrence> {
+    let url = string_literal(expr)?;
+    let range = ast_text_range(expr);
+    Some(HarborUrlOccurrence { url, range })
+}
+
+fn ast_text_range(node: &impl rnix::ast::AstNode) -> std::ops::Range<usize> {
+    let range = node.syntax().text_range();
+    usize::from(range.start())..usize::from(range.end())
 }
 
 fn string_literal(expr: &Expr) -> Option<String> {
