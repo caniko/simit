@@ -2316,18 +2316,49 @@ fn independent_publication_qualifies_native_components_and_keeps_version_drift_s
     assert_eq!(workflow["on"]["push"]["tags"][0], "worker/v[0-9]*");
     assert_eq!(workflow["permissions"]["contents"], "read");
     assert_eq!(workflow["jobs"]["build"]["needs"][0], "qualified");
-    assert_eq!(text.matches("name: Verify generated workflows").count(), 1);
+    assert_eq!(
+        workflow["jobs"]["qualified"]["uses"],
+        "./.github/workflows/release-qualification.yaml"
+    );
+    assert_eq!(
+        workflow["jobs"]["qualified"]["permissions"]["contents"],
+        "read"
+    );
+    assert!(workflow["jobs"]["qualified"].get("secrets").is_none());
+    assert_eq!(workflow["jobs"]["qualified"]["needs"][0], "validate");
+    let job_keys: Vec<_> = workflow["jobs"]
+        .as_mapping()
+        .unwrap()
+        .keys()
+        .filter_map(|k| k.as_str())
+        .collect();
+    assert_eq!(job_keys, ["build", "qualified", "validate"]);
+    assert!(workflow["on"]["workflow_dispatch"].is_null());
+    assert!(!text.contains("secrets."));
+    let qual_path = temp
+        .path()
+        .join(".github/workflows/release-qualification.yaml");
+    let qual_text = fs::read_to_string(&qual_path).unwrap();
+    let qual_workflow: serde_yaml::Value = serde_yaml::from_str(&qual_text).unwrap();
+    assert!(qual_workflow["on"].get("workflow_call").is_some());
+    assert_eq!(qual_workflow["on"].as_mapping().unwrap().len(), 1);
+    assert_eq!(qual_workflow["permissions"]["contents"], "read");
+    assert!(!qual_text.contains("secrets."));
+    assert_eq!(
+        qual_text
+            .matches("name: Verify generated workflows")
+            .count(),
+        1
+    );
     assert!(
-        workflow["jobs"]["plan"]["steps"]
+        qual_workflow["jobs"]["plan"]["steps"]
             .as_sequence()
             .unwrap()
             .iter()
             .any(|step| step["name"] == "Verify generated workflows")
     );
-    assert!(workflow["on"]["workflow_dispatch"].is_null());
-    assert!(!text.contains("secrets."));
     assert_eq!(
-        workflow["jobs"]["plan"]["steps"]
+        qual_workflow["jobs"]["plan"]["steps"]
             .as_sequence()
             .unwrap()
             .iter()
@@ -2342,13 +2373,24 @@ fn independent_publication_qualifies_native_components_and_keeps_version_drift_s
         "component-python",
         "component-worker",
     ] {
-        assert_public_input_transport(&workflow["jobs"][id]);
+        assert_public_input_transport(&qual_workflow["jobs"][id]);
+        let checkout = qual_workflow["jobs"][id]["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|step| {
+                step["uses"]
+                    .as_str()
+                    .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+            })
+            .unwrap();
+        assert_eq!(checkout["with"]["ref"], "${{ github.sha }}");
     }
     assert_eq!(
-        workflow["jobs"]["component-python"]["strategy"]["matrix"]["include"][0]["runner"],
+        qual_workflow["jobs"]["component-python"]["strategy"]["matrix"]["include"][0]["runner"],
         "macos-14"
     );
-    let steps = workflow["jobs"]["component-python"]["steps"]
+    let steps = qual_workflow["jobs"]["component-python"]["steps"]
         .as_sequence()
         .unwrap();
     let system_guard = steps
@@ -2786,7 +2828,11 @@ fn submodule_components_fetch_recursively_in_every_generated_checkout() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    for workflow in ["ci.yaml", "publish-crate-engine.yaml"] {
+    for (workflow, min_checkouts) in [
+        ("ci.yaml", 2),
+        ("release-qualification.yaml", 2),
+        ("publish-crate-engine.yaml", 1),
+    ] {
         let workflow: serde_yaml::Value = serde_yaml::from_slice(
             &fs::read(root.join(".github/workflows").join(workflow)).unwrap(),
         )
@@ -2795,14 +2841,15 @@ fn submodule_components_fetch_recursively_in_every_generated_checkout() {
             .as_mapping()
             .unwrap()
             .values()
-            .flat_map(|job| job["steps"].as_sequence().unwrap())
+            .filter_map(|job| job["steps"].as_sequence())
+            .flatten()
             .filter(|step| {
                 step["uses"]
                     .as_str()
                     .is_some_and(|uses| uses.starts_with("actions/checkout@"))
             })
             .collect();
-        assert!(checkouts.len() > 1);
+        assert!(checkouts.len() >= min_checkouts);
         for step in checkouts {
             assert_eq!(step["with"]["submodules"], "recursive");
         }
@@ -3235,5 +3282,109 @@ fn monorepo_ci_defaults_to_release_artifact_caches() {
     assert!(
         text.contains("substituters = https://release.example"),
         "{text}"
+    );
+}
+
+#[test]
+fn monorepo_release_workflows_match_reusable_qualification_snapshots() {
+    let temp = fixture();
+    let root = temp.path();
+    let mut config = fs::read_to_string(root.join("simit.toml"))
+        .unwrap()
+        .replace(
+            "runtime = \"nix\"",
+            "runtime = \"nix\"\npublish_crates = true\n\n[ci.cache]\nsubstituters = [\"https://cache.example\"]\ntrusted_public_keys = [\"cache.example:1\"]\n\n[ci.nix_system_runners]\nx86_64-linux = \"ubuntu-24.04\"\naarch64-darwin = \"macos-14\"",
+        )
+        .replace(
+            "schema_version = 1",
+            "schema_version = 1\nsubmodules = true",
+        );
+    for id in ["core", "rust", "python", "worker"] {
+        config = config.replace(
+            &format!("id = \"{id}\""),
+            &format!("id = \"{id}\"\nchecks = [{{ id = \"qualify\", run = \"true\" }}]"),
+        );
+    }
+    config = config.replace(
+        "id = \"python\"",
+        "id = \"python\"\nsystems = [\"aarch64-darwin\"]",
+    );
+    write(root, "simit.toml", &config);
+
+    let output = common::simit()
+        .current_dir(root)
+        .args(["init", "ci"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let snapshots = [
+        (
+            "release-qualification.yaml",
+            include_str!("fixtures/monorepo-release/release-qualification.yaml"),
+        ),
+        (
+            "publish-crate-engine.yaml",
+            include_str!("fixtures/monorepo-release/publish-crate-engine.yaml"),
+        ),
+        (
+            "publish-crate-worker.yaml",
+            include_str!("fixtures/monorepo-release/publish-crate-worker.yaml"),
+        ),
+        (
+            "trusted-publish-crate-worker.yaml",
+            include_str!("fixtures/monorepo-release/trusted-publish-crate-worker.yaml"),
+        ),
+    ];
+    for (name, expected) in snapshots {
+        let actual = fs::read_to_string(root.join(".github/workflows").join(name)).unwrap();
+        assert_eq!(actual, expected, "golden snapshot mismatch for {name}");
+    }
+
+    // Confirm CI caches remain in ci.yaml but are stripped from release-qualification.yaml.
+    let ci_yaml = fs::read_to_string(root.join(".github/workflows/ci.yaml")).unwrap();
+    let qual_yaml =
+        fs::read_to_string(root.join(".github/workflows/release-qualification.yaml")).unwrap();
+    let worker_yaml =
+        fs::read_to_string(root.join(".github/workflows/publish-crate-worker.yaml")).unwrap();
+    assert!(ci_yaml.contains("https://cache.example"));
+    assert!(!qual_yaml.contains("extra_nix_config"));
+    assert!(!qual_yaml.contains("https://cache.example"));
+    assert!(!qual_yaml.contains("id-token"));
+    assert!(!worker_yaml.contains("id-token"));
+    assert!(
+        worker_yaml.len() * 3 < qual_yaml.len(),
+        "compact publisher ({}) must stay dramatically smaller than shared qualification ({})",
+        worker_yaml.len(),
+        qual_yaml.len()
+    );
+
+    for entry in fs::read_dir(root.join(".github/workflows")).unwrap() {
+        let path = entry.unwrap().path();
+        let output = Command::new("actionlint").arg(&path).output().unwrap();
+        assert!(
+            output.status.success(),
+            "actionlint failed for {}: {output:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn monorepo_without_publishers_omits_reusable_release_qualification_workflow() {
+    let temp = fixture();
+    let root = temp.path();
+    enroll_release_checks(root);
+    let output = common::simit()
+        .current_dir(root)
+        .args(["init", "ci"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(root.join(".github/workflows/ci.yaml").exists());
+    assert!(
+        !root
+            .join(".github/workflows/release-qualification.yaml")
+            .exists()
     );
 }

@@ -12,11 +12,7 @@ use crate::{
 
 use super::native_registry::Registry;
 
-pub(super) fn files(
-    root: &Path,
-    config: &ProjectConfig,
-    qualification: &Value,
-) -> Result<Vec<GeneratedFile>> {
+pub(super) fn files(root: &Path, config: &ProjectConfig) -> Result<Vec<GeneratedFile>> {
     let mut files = Vec::new();
     for component in &config
         .monorepo
@@ -64,8 +60,10 @@ pub(super) fn files(
             // part of the publication trust boundary, not configurable capacity.
             let runner = "ubuntu-24.04";
             let node24 = crate::render::ci::github_runner_supports_node24(runner);
+            let mut validate_checkout = super::ci::checkout(node24);
+            validate_checkout["with"]["ref"] = json!("${{ github.sha }}");
             let mut validate_steps = vec![
-                super::ci::checkout(node24),
+                validate_checkout,
                 super::ci::install_nix(None, config.ci.nix_setup_action_ref.as_ref()),
                 super::ci::input_transport(),
                 tag_check.clone(),
@@ -73,13 +71,7 @@ pub(super) fn files(
             ];
             validate_steps.push(json!({"id": "native-upload", "name": "Upload native release archive", "uses": action("actions/upload-artifact", if node24 { "v7.0.2" } else { "v4.6.2" }), "with": {"name": artifact_name, "path": "${{ runner.temp }}/native-release-dist", "if-no-files-found": "error", "retention-days": 30}}));
             let display = format!("Build {} {}", registry.name(), owner.namespace);
-            let mut workflow = json!({"name": display, "on": {"push": {"tags": [format!("{}/v[0-9]*", owner.namespace)]}}, "permissions": {"contents": "read"}, "concurrency": {"group": format!("publish-native-{}-${{{{ github.ref }}}}", owner.namespace), "cancel-in-progress": false}, "jobs": {"validate": {"needs": ["qualified"], "runs-on": runner, "timeout-minutes": 30, "env": env, "steps": validate_steps}}});
-            workflow["jobs"].as_object_mut().unwrap().extend(
-                super::ci::full_qualification(qualification)?
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            );
+            let mut workflow = json!({"name": display, "on": {"push": {"tags": [format!("{}/v[0-9]*", owner.namespace)]}}, "permissions": {"contents": "read"}, "concurrency": {"group": format!("publish-native-{}-${{{{ github.ref }}}}", owner.namespace), "cancel-in-progress": false}, "jobs": {"qualified": super::ci::reusable_qualification_job(), "validate": {"needs": ["qualified"], "runs-on": runner, "timeout-minutes": 30, "env": env, "steps": validate_steps}}});
             super::ci::checkout_submodules(config, &mut workflow);
             let source_path = format!(
                 ".github/workflows/publish-{}-{}.yaml",

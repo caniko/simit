@@ -16,6 +16,15 @@ use crate::render::ci::{GENERATED_WORKFLOW_MARKER, github_action_ref};
 // to at most three 20-second subprocesses; reserve two minutes at both boundaries.
 const DIAGNOSTIC_GRACE_MINUTES: u64 = 2;
 const HOSTED_JOB_MINUTES: u64 = 360;
+pub(super) const RELEASE_QUALIFICATION_WORKFLOW_PATH: &str =
+    ".github/workflows/release-qualification.yaml";
+
+pub(super) fn reusable_qualification_job() -> Value {
+    json!({
+        "uses": format!("./{RELEASE_QUALIFICATION_WORKFLOW_PATH}"),
+        "permissions": {"contents": "read"},
+    })
+}
 
 /// The aggregate fails closed: a cancelled, absent or non-array selection means
 /// no one knows which components were qualified, so the gate must fail. Only an
@@ -413,9 +422,9 @@ pub(crate) fn files(
     if !include_publishers {
         return Ok(files);
     }
-    let native = super::native_ci::files(root, config, &workflow)?;
+    let native = super::native_ci::files(root, config)?;
     let has_native = !native.is_empty();
-    files.extend(native);
+    let mut crate_files = Vec::new();
     if config.ci.publish_crates {
         if config.release.signing.trust_root.as_str() != "keys/maintainers.gpg" {
             bail!(
@@ -470,41 +479,38 @@ pub(crate) fn files(
                     .context("independent publication requires a source workflow")?;
                 let mut release: Value = serde_yaml::from_str(&file.content)?;
                 release["permissions"] = json!({"contents": "read"});
-                // Qualify the entire graph, including non-Cargo checks, before
-                // constructing the archive for the independent publisher.
-                let qualification = full_qualification(&workflow)?;
-                require_hosted_qualification(&qualification)?;
+                // Qualify the entire graph via the shared reusable workflow after
+                // signed-tag validation and before constructing the archive.
+                let mut qualified_job = reusable_qualification_job();
+                if release["jobs"].get("validate").is_some() {
+                    qualified_job["needs"] = json!(["validate"]);
+                }
                 release["jobs"]
                     .as_object_mut()
                     .context("release jobs must be a mapping")?
-                    .extend(
-                        qualification
-                            .as_object()
-                            .context("qualification jobs must be a mapping")?
-                            .clone(),
-                    );
+                    .insert("qualified".into(), qualified_job);
                 release["jobs"]["build"]["needs"] = json!(["qualified"]);
                 checkout_submodules(config, &mut release);
                 file.content = format!(
                     "{GENERATED_WORKFLOW_MARKER}\n{}",
                     serde_yaml::to_string(&release)?
                 );
-                let validation_options = crate::render::ci::CiOptions {
-                    required_gates: graph
-                        .components
-                        .values()
-                        .flat_map(|component| component.checks.iter().cloned())
-                        .collect(),
-                    ..Default::default()
-                };
                 crate::render::ci::validate_credential_free_workflow(
                     &file.content,
-                    &validation_options,
+                    &crate::render::ci::CiOptions::default(),
                 )?;
-                files.extend(generated);
+                crate_files.extend(generated);
             }
         }
     }
+    let has_crates = !crate_files.is_empty();
+    if has_native || has_crates {
+        files.push(release_qualification_file(
+            config, &workflow, &graph, has_crates,
+        )?);
+    }
+    files.extend(native);
+    files.extend(crate_files);
     if config.ci.publish_crates || has_native {
         if trust_root {
             files.push(crate::release_trust::generated_file(
@@ -520,6 +526,42 @@ pub(crate) fn files(
     Ok(files)
 }
 
+fn release_qualification_file(
+    config: &ProjectConfig,
+    workflow: &Value,
+    graph: &super::Graph,
+    require_hosted: bool,
+) -> Result<GeneratedFile> {
+    let qualification = full_qualification(workflow)?;
+    if require_hosted {
+        require_hosted_qualification(&qualification)?;
+    }
+    let mut reusable = json!({
+        "name": "Monorepo release qualification",
+        "on": {"workflow_call": {}},
+        "permissions": {"contents": "read"},
+        "jobs": qualification,
+    });
+    checkout_submodules(config, &mut reusable);
+    let content = format!(
+        "{GENERATED_WORKFLOW_MARKER}\n{}",
+        serde_yaml::to_string(&reusable)?
+    );
+    let validation_options = crate::render::ci::CiOptions {
+        required_gates: graph
+            .components
+            .values()
+            .flat_map(|component| component.checks.iter().cloned())
+            .collect(),
+        ..Default::default()
+    };
+    crate::render::ci::validate_credential_free_workflow(&content, &validation_options)?;
+    Ok(GeneratedFile {
+        relative_path: PathBuf::from(RELEASE_QUALIFICATION_WORKFLOW_PATH),
+        content,
+    })
+}
+
 pub(super) fn full_qualification(workflow: &Value) -> Result<Value> {
     let mut jobs = workflow["jobs"].clone();
     let plan = jobs["plan"]["steps"]
@@ -529,7 +571,8 @@ pub(super) fn full_qualification(workflow: &Value) -> Result<Value> {
         .find(|step| step["id"] == "plan")
         .context("qualification plan step is missing")?;
     plan["env"]["BASE_REVISION"] = json!("");
-    // Publication resolves only its declared substituters, never CI caches.
+    // Publication resolves only its declared substituters, never CI caches,
+    // and checks out the exact immutable event revision rather than a floating ref.
     for job in jobs
         .as_object_mut()
         .into_iter()
@@ -538,6 +581,12 @@ pub(super) fn full_qualification(workflow: &Value) -> Result<Value> {
         for step in job["steps"].as_array_mut().into_iter().flatten() {
             if let Some(with) = step.get_mut("with").and_then(Value::as_object_mut) {
                 with.remove("extra_nix_config");
+            }
+            if step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+            {
+                step["with"]["ref"] = json!("${{ github.sha }}");
             }
         }
     }
