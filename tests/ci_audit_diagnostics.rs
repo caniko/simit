@@ -689,3 +689,47 @@ fn review_only_client_repo_missing_workflows_emits_review_only_repair_command() 
         Some("simit init ci --review-only")
     );
 }
+
+#[test]
+fn config_only_repo_with_invalid_simit_toml_reports_unsupported_config_and_fails() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_git_repo(root, "https://github.com/caniko/broken-review-only.git");
+    write_file(
+        root,
+        "simit.toml",
+        "[review]\nrole = 'client'\nunknown_key = true\n",
+    );
+    write_file(
+        root,
+        ".github/workflows/review-client.yml",
+        "name: Valid YAML\non:\n  workflow_dispatch:\njobs:\n  noop:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+    );
+
+    let audit_out = run_simit(root, &["projects", "audit", "--json", "."]);
+    assert_eq!(
+        audit_out.status.code(),
+        Some(2),
+        "invalid simit.toml in config-only repo must fail with tool error exit 2, stderr={}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let report: AuditReport = serde_json::from_slice(&audit_out.stdout).unwrap();
+    let project = &report.projects[0];
+    assert!(project.applicable);
+    assert_eq!(project.ci_status, FeatureStatus::Drift);
+    assert!(
+        !project.errors.is_empty(),
+        "expected tool error for invalid simit.toml"
+    );
+    assert!(
+        project.findings.iter().any(|finding| matches!(
+            finding,
+            AuditFinding::UnsupportedConfig {
+                source: Some(source),
+                ..
+            } if source == &PathBuf::from("simit.toml")
+        )),
+        "expected UnsupportedConfig finding for simit.toml, got {:?}",
+        project.findings
+    );
+}

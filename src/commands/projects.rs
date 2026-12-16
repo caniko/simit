@@ -348,8 +348,12 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
             || path.join("pyproject.toml").is_file()
             || path.join("uv.lock").is_file()
             || path.join("flake.nix").is_file()
-            || ProjectConfig::load(path.as_std_path())
-                .is_ok_and(|config| ci_audit::has_explicit_ci_config(&config));
+            || match ProjectConfig::load(path.as_std_path()) {
+                Ok(config) => {
+                    ci_audit::has_explicit_ci_config(&config) || config.ci.qualified_by.is_some()
+                }
+                Err(_) => true,
+            };
         let forge = ci_audit::resolve_forge_identity(path.as_std_path());
         let mut project = AuditProject {
             path: path.clone(),
