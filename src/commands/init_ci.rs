@@ -3024,6 +3024,7 @@ pub(crate) fn is_ci_managed_workflow_name(name: &std::ffi::OsStr) -> bool {
             | "trusted-publish-crate.yml"
             | "release-artifacts.yaml"
             | "release-artifacts.yml"
+            | "release-qualification.yaml"
             | "nix-builds.yaml"
             | "nix-builds.yml"
             | "producer-custody.yaml"

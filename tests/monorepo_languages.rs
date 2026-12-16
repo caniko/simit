@@ -121,7 +121,15 @@ fn native_private_build_capacity_never_receives_publication_credentials() {
     let source: serde_yaml::Value = serde_yaml::from_str(&source).unwrap();
     assert_eq!(source["jobs"]["validate"]["runs-on"], "ubuntu-24.04");
     assert_eq!(
-        source["jobs"]["component-python"]["runs-on"],
+        source["jobs"]["qualified"]["uses"],
+        "./.github/workflows/release-qualification.yaml"
+    );
+    let qualification =
+        fs::read_to_string(root.join(".github/workflows/release-qualification.yaml")).unwrap();
+    assert!(!qualification.contains("secrets."), "{qualification}");
+    let qualification: serde_yaml::Value = serde_yaml::from_str(&qualification).unwrap();
+    assert_eq!(
+        qualification["jobs"]["component-python"]["runs-on"],
         "private-builder"
     );
     let publisher =
@@ -1921,15 +1929,37 @@ fn eligible_native_publication_qualifies_the_full_graph_and_preserves_private_ow
     assert_eq!(workflow["jobs"]["validate"]["needs"][0], "qualified");
     assert!(workflow["jobs"].get("publish").is_none());
     assert_eq!(workflow["permissions"]["contents"], "read");
-    for job in workflow["jobs"].as_mapping().unwrap().values() {
-        for step in job["steps"].as_sequence().unwrap() {
-            assert!(
-                step.get("env")
-                    .is_none_or(|env| env.as_mapping().is_none_or(|env| !env.is_empty()))
-            );
+    assert_eq!(
+        workflow["jobs"]["qualified"]["uses"],
+        "./.github/workflows/release-qualification.yaml"
+    );
+    assert_eq!(
+        workflow["jobs"]["qualified"]["permissions"]["contents"],
+        "read"
+    );
+    assert!(workflow["jobs"]["qualified"].get("secrets").is_none());
+    assert_eq!(workflow["jobs"].as_mapping().unwrap().len(), 2);
+    let qual_source =
+        fs::read_to_string(root.join(".github/workflows/release-qualification.yaml")).unwrap();
+    let qual_workflow: serde_yaml::Value = serde_yaml::from_str(&qual_source).unwrap();
+    assert!(qual_workflow["on"].get("workflow_call").is_some());
+    assert_eq!(qual_workflow["permissions"]["contents"], "read");
+    assert!(!qual_source.contains("secrets."));
+    for target in [&workflow, &qual_workflow] {
+        for job in target["jobs"].as_mapping().unwrap().values() {
+            if let Some(steps) = job["steps"].as_sequence() {
+                for step in steps {
+                    assert!(
+                        step.get("env")
+                            .is_none_or(|env| env.as_mapping().is_none_or(|env| !env.is_empty()))
+                    );
+                }
+            }
         }
     }
-    let plan_steps = workflow["jobs"]["plan"]["steps"].as_sequence().unwrap();
+    let plan_steps = qual_workflow["jobs"]["plan"]["steps"]
+        .as_sequence()
+        .unwrap();
     let plan = plan_steps.iter().find(|step| step["id"] == "plan").unwrap();
     assert_eq!(plan["env"]["BASE_REVISION"], "");
     assert!(source.contains("git verify-tag"));

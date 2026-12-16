@@ -363,6 +363,13 @@ pub fn run(command: ReleaseCommand) -> Result<()> {
     } else {
         verify_tag_only_source_workflow(&signed_workflow.stdout, &enrolled_workflow)?;
     }
+    verify_referenced_reusable_workflows_from_git(
+        state.path(),
+        &source,
+        &trusted_root,
+        &bound.source_sha,
+        &enrolled_workflow,
+    )?;
     checkout_signed_source(state.path(), &source, &bound.source_sha)?;
     let submodules = if command.source_submodules {
         super::source::admit_submodules(
@@ -883,6 +890,144 @@ fn verify_tag_only_source_workflow_with_prefix(
         "source publication must have only the enrolled semver tag filter"
     );
     Ok(())
+}
+
+const MAX_REUSABLE_WORKFLOW_DEPTH: usize = 4;
+
+/// Any same-repo reusable workflow invoked by an enrolled release workflow
+/// executes at the signed tag commit (`bound.source_sha`). Compare every
+/// transitively referenced local `./.github/workflows/*.{yaml,yml}` callee at
+/// `source_sha` against its independently enrolled definition on the trusted
+/// default-branch checkout so an older signed revision with weaker
+/// qualification cannot pass admission behind an unchanged compact caller.
+fn verify_referenced_reusable_workflows_from_git(
+    state: &Path,
+    source: &Path,
+    trusted_root: &Path,
+    source_sha: &str,
+    enrolled_root_workflow: &[u8],
+) -> Result<()> {
+    verify_referenced_reusable_workflows(enrolled_root_workflow, |rel_path| {
+        let tree_entry = output(
+            data_command("git", state)?
+                .arg("-C")
+                .arg(source)
+                .args(["ls-tree", source_sha, "--", rel_path]),
+        )
+        .with_context(|| {
+            format!("failed to inspect referenced reusable workflow `{rel_path}` at {source_sha}")
+        })?;
+        let entry_line = String::from_utf8_lossy(&tree_entry.stdout);
+        ensure!(
+            entry_line.starts_with("100644 blob ") || entry_line.starts_with("100755 blob "),
+            "signed revision {source_sha} must contain regular file for referenced reusable workflow `{rel_path}`"
+        );
+        let signed = output(
+            data_command("git", state)?
+                .arg("-C")
+                .arg(source)
+                .args(["show"])
+                .arg(format!("{source_sha}:{rel_path}")),
+        )
+        .with_context(|| {
+            format!(
+                "signed revision {source_sha} is missing referenced reusable workflow `{rel_path}`"
+            )
+        })?;
+        let enrolled_path = trusted_root.join(rel_path);
+        let metadata = fs::symlink_metadata(&enrolled_path).with_context(|| {
+            format!("trusted checkout is missing referenced reusable workflow `{rel_path}`")
+        })?;
+        ensure!(
+            metadata.file_type().is_file(),
+            "trusted reusable workflow `{rel_path}` must be a regular file"
+        );
+        let enrolled = fs::read(&enrolled_path)
+            .with_context(|| format!("failed to read trusted reusable workflow `{rel_path}`"))?;
+        Ok((signed.stdout, enrolled))
+    })
+}
+
+fn verify_referenced_reusable_workflows(
+    enrolled_root_workflow: &[u8],
+    mut load_pair: impl FnMut(&str) -> Result<(Vec<u8>, Vec<u8>)>,
+) -> Result<()> {
+    let root_doc: serde_yaml::Value = serde_yaml::from_slice(enrolled_root_workflow)?;
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for rel_path in extract_local_reusable_workflows(&root_doc)? {
+        if visited.insert(rel_path.clone()) {
+            queue.push_back((rel_path, 1usize));
+        }
+    }
+    while let Some((rel_path, depth)) = queue.pop_front() {
+        ensure!(
+            depth <= MAX_REUSABLE_WORKFLOW_DEPTH,
+            "reusable workflow nesting exceeds GitHub Actions limit ({MAX_REUSABLE_WORKFLOW_DEPTH}) at `{rel_path}`"
+        );
+        let (signed_bytes, enrolled_bytes) = load_pair(&rel_path)?;
+        let signed_doc: serde_yaml::Value = serde_yaml::from_slice(&signed_bytes)
+            .with_context(|| format!("invalid YAML in signed reusable workflow `{rel_path}`"))?;
+        let enrolled_doc: serde_yaml::Value = serde_yaml::from_slice(&enrolled_bytes)
+            .with_context(|| format!("invalid YAML in enrolled reusable workflow `{rel_path}`"))?;
+        ensure!(
+            signed_doc == enrolled_doc,
+            "signed reusable workflow `{rel_path}` differs from independently enrolled definition"
+        );
+        ensure!(
+            has_workflow_call_trigger(&signed_doc["on"]),
+            "referenced reusable workflow `{rel_path}` must declare a workflow_call trigger"
+        );
+        for nested in extract_local_reusable_workflows(&enrolled_doc)? {
+            if visited.insert(nested.clone()) {
+                queue.push_back((nested, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_local_reusable_workflows(workflow: &serde_yaml::Value) -> Result<Vec<String>> {
+    let Some(jobs) = workflow.get("jobs").and_then(serde_yaml::Value::as_mapping) else {
+        return Ok(Vec::new());
+    };
+    let uses_key = serde_yaml::Value::String("uses".into());
+    let mut paths = Vec::new();
+    for (job_name, job_def) in jobs {
+        let Some(job_map) = job_def.as_mapping() else {
+            continue;
+        };
+        let Some(uses_val) = job_map.get(&uses_key) else {
+            continue;
+        };
+        let uses = uses_val.as_str().with_context(|| {
+            format!(
+                "reusable workflow reference in job `{}` must be a string",
+                job_name.as_str().unwrap_or("<non-string>")
+            )
+        })?;
+        if let Some(rel_path) = uses.strip_prefix("./") {
+            ensure!(
+                super::is_workflow_path(rel_path),
+                "local reusable workflow reference `{uses}` must stay within .github/workflows/"
+            );
+            paths.push(rel_path.to_owned());
+        }
+    }
+    Ok(paths)
+}
+
+fn has_workflow_call_trigger(on_value: &serde_yaml::Value) -> bool {
+    match on_value {
+        serde_yaml::Value::String(trigger) => trigger == "workflow_call",
+        serde_yaml::Value::Sequence(triggers) => triggers
+            .iter()
+            .any(|item| item.as_str() == Some("workflow_call")),
+        serde_yaml::Value::Mapping(triggers) => {
+            triggers.contains_key(serde_yaml::Value::String("workflow_call".into()))
+        }
+        _ => false,
+    }
 }
 
 fn select_native_artifact<'a>(
@@ -2780,6 +2925,263 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn reusable_qualification_workflow_must_match_enrolled_definition() {
+        let caller = b"\
+on:
+  push:
+    tags: ['harbor-cache/v[0-9]*']
+permissions:
+  contents: read
+jobs:
+  qualified:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-qualification.yaml
+  build:
+    needs: [qualified]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: cargo package
+";
+        let enrolled_qual = b"\
+on:
+  workflow_call: {}
+permissions:
+  contents: read
+jobs:
+  component-rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: cargo test
+  qualified:
+    needs: [component-rust]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
+";
+        let equivalent_qual = b"\
+# comment & key-order equivalent
+permissions: {contents: read}
+jobs:
+  qualified: {steps: [{run: 'true'}], runs-on: ubuntu-24.04, needs: [component-rust]}
+  component-rust: {steps: [{run: cargo test}], runs-on: ubuntu-24.04}
+on: {workflow_call: {}}
+";
+        verify_tag_only_source_workflow_with_namespace(caller, caller, Some("harbor-cache"))
+            .unwrap();
+        verify_referenced_reusable_workflows(caller, |path| {
+            assert_eq!(path, ".github/workflows/release-qualification.yaml");
+            Ok((equivalent_qual.to_vec(), enrolled_qual.to_vec()))
+        })
+        .unwrap();
+
+        // Weakening or mutating the signed reusable qualification workflow must be rejected.
+        let weakened_qual = b"\
+on:
+  workflow_call: {}
+permissions:
+  contents: read
+jobs:
+  qualified:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
+";
+        let err = verify_referenced_reusable_workflows(caller, |_| {
+            Ok((weakened_qual.to_vec(), enrolled_qual.to_vec()))
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("differs from independently enrolled"),
+            "unexpected error: {err}"
+        );
+
+        // Local reusable workflow references outside .github/workflows/ must be rejected.
+        let bad_caller = b"\
+on:
+  push:
+    tags: ['harbor-cache/v[0-9]*']
+jobs:
+  qualified:
+    uses: ./.github/workflows/../evil.yaml
+";
+        assert!(
+            verify_referenced_reusable_workflows(bad_caller, |_| {
+                unreachable!("invalid path must fail before loading")
+            })
+            .is_err()
+        );
+
+        // Nested local reusable workflows are verified transitively.
+        let nested_outer = b"\
+on:
+  workflow_call: {}
+jobs:
+  inner:
+    uses: ./.github/workflows/release-inner.yaml
+";
+        let nested_inner_enrolled = b"\
+on:
+  workflow_call: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: cargo test
+";
+        let nested_inner_weakened = b"\
+on:
+  workflow_call: {}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
+";
+        assert!(
+            verify_referenced_reusable_workflows(caller, |path| match path {
+                ".github/workflows/release-qualification.yaml" => {
+                    Ok((nested_outer.to_vec(), nested_outer.to_vec()))
+                }
+                ".github/workflows/release-inner.yaml" => {
+                    Ok((
+                        nested_inner_weakened.to_vec(),
+                        nested_inner_enrolled.to_vec(),
+                    ))
+                }
+                other => panic!("unexpected reusable workflow path: {other}"),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn older_signed_commit_with_weaker_reusable_qualification_is_rejected() {
+        let temp = TempDir::new().unwrap();
+        let state = temp.path().join("state");
+        let repo = temp.path().join("source");
+        let trusted = temp.path().join("trusted");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+        fs::create_dir_all(trusted.join(".github/workflows")).unwrap();
+
+        let caller = "\
+on:
+  push:
+    tags: ['worker/v[0-9]*']
+permissions:
+  contents: read
+jobs:
+  qualified:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-qualification.yaml
+";
+        let weaker_qual = "\
+on:
+  workflow_call: {}
+jobs:
+  qualified:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
+";
+        let enrolled_qual = "\
+on:
+  workflow_call: {}
+jobs:
+  component-rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: cargo test
+  qualified:
+    needs: [component-rust]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
+";
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "trunk"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+
+        fs::write(
+            repo.join(".github/workflows/publish-crate-worker.yaml"),
+            caller,
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".github/workflows/release-qualification.yaml"),
+            weaker_qual,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&[
+            "commit",
+            "-m",
+            "older release revision with weaker qualification",
+        ]);
+        let older_sha = git(&["rev-parse", "HEAD"]);
+
+        fs::write(
+            repo.join(".github/workflows/release-qualification.yaml"),
+            enrolled_qual,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "strengthen qualification graph"]);
+        let enrolled_sha = git(&["rev-parse", "HEAD"]);
+
+        fs::write(
+            trusted.join(".github/workflows/publish-crate-worker.yaml"),
+            caller,
+        )
+        .unwrap();
+        fs::write(
+            trusted.join(".github/workflows/release-qualification.yaml"),
+            enrolled_qual,
+        )
+        .unwrap();
+
+        // Enrolled commit passes admission.
+        verify_referenced_reusable_workflows_from_git(
+            &state,
+            &repo,
+            &trusted,
+            &enrolled_sha,
+            caller.as_bytes(),
+        )
+        .unwrap();
+
+        // Older reachable commit with identical caller but weaker release-qualification.yaml fails.
+        let err = verify_referenced_reusable_workflows_from_git(
+            &state,
+            &repo,
+            &trusted,
+            &older_sha,
+            caller.as_bytes(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("differs from independently enrolled"),
+            "expected mismatch error, got: {err}"
+        );
     }
 
     #[test]
