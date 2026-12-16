@@ -134,16 +134,10 @@ pub enum FeatureStatus {
     Absent,
 }
 
-/// Live comparison of generated CI files in one checkout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CiAudit {
-    pub status: FeatureStatus,
-    pub provider: Option<CiProvider>,
-    pub platform: Option<String>,
-    pub changed_files: Vec<PathBuf>,
-    pub missing_files: Vec<PathBuf>,
-    pub extra_generated_files: Vec<PathBuf>,
-}
+pub use crate::ci_audit::{
+    AuditFinding, AuditProject, AuditReport, CiAudit, ForgeIdentity, ForgeIdentitySource,
+    ForgeKind, ForgePolicy, WorkflowYamlError,
+};
 
 impl Default for Registry {
     fn default() -> Self {
@@ -554,7 +548,10 @@ pub fn detect_feature_status(workspace_root: &Path) -> BTreeMap<String, FeatureS
 /// Compare the checkout's marked CI workflows with the files Simit would
 /// generate today. This deliberately bypasses the per-user project registry.
 pub fn audit_ci(workspace_root: &Path) -> Result<CiAudit> {
-    let workflows = collect_workflow_files(workspace_root)?
+    let all_workflows = collect_workflow_files(workspace_root)?;
+    let invalid_workflows = crate::ci_audit::validate_workflows(&all_workflows);
+    let forge = crate::ci_audit::resolve_forge_identity(workspace_root);
+    let workflows = all_workflows
         .into_iter()
         .filter(|file| !is_release_workflow(file) && !is_manual_gates_workflow(file))
         .collect::<Vec<_>>();
@@ -564,14 +561,12 @@ pub fn audit_ci(workspace_root: &Path) -> Result<CiAudit> {
         .filter(|file| !is_supplementary_workflow(file))
         .collect::<Vec<_>>();
 
+    let config = ProjectConfig::load(workspace_root)?;
+
     // Delegated qualification: only Pages-style publication workflows are
     // expected; marked primary-CI workflows are leftovers.
-    if ProjectConfig::load(workspace_root)?
-        .ci
-        .qualified_by
-        .is_some()
-    {
-        let stale = marked
+    if config.ci.qualified_by.is_some() {
+        let mut stale = marked
             .iter()
             .filter(|file| {
                 file.relative_path
@@ -580,40 +575,86 @@ pub fn audit_ci(workspace_root: &Path) -> Result<CiAudit> {
             })
             .map(|file| file.relative_path.clone())
             .collect::<Vec<_>>();
+        stale.sort();
+        let mut findings = invalid_workflows;
+        for path in &stale {
+            findings.push(AuditFinding::ExtraGeneratedFile { path: path.clone() });
+        }
+        let delegated_backend = CiBackend::from_parts(CiProvider::Actions, Platform::Github)?;
+        if let Some(mismatch) =
+            crate::ci_audit::forge_mismatch_finding(forge.as_ref(), delegated_backend)
+        {
+            findings.push(mismatch);
+        }
         return Ok(CiAudit {
-            status: if stale.is_empty() {
+            status: if stale.is_empty()
+                && !findings.iter().any(|finding| {
+                    matches!(
+                        finding,
+                        AuditFinding::InvalidWorkflow { .. } | AuditFinding::ForgeMismatch { .. }
+                    )
+                }) {
                 FeatureStatus::Managed
             } else {
                 FeatureStatus::Drift
             },
             provider: Some(CiProvider::Actions),
             platform: Some(Platform::Github.as_str().to_owned()),
+            forge,
             changed_files: Vec::new(),
             missing_files: Vec::new(),
             extra_generated_files: stale,
+            findings,
         });
     }
 
-    if marked.is_empty() {
+    if marked.is_empty() && !unmarked.is_empty() {
         return Ok(CiAudit {
-            status: if unmarked.is_empty() {
-                FeatureStatus::Absent
-            } else {
-                FeatureStatus::HandRolled
-            },
+            status: FeatureStatus::HandRolled,
             provider: None,
             platform: None,
+            forge,
             changed_files: Vec::new(),
             missing_files: Vec::new(),
             extra_generated_files: Vec::new(),
+            findings: invalid_workflows,
         });
     }
 
-    let backend = infer_ci_target(&marked)?;
-    let expected = infer_expected_ci_files(workspace_root, &marked)?
+    if marked.is_empty() && !crate::ci_audit::has_explicit_ci_config(&config) {
+        return Ok(CiAudit {
+            status: FeatureStatus::Absent,
+            provider: None,
+            platform: None,
+            forge,
+            changed_files: Vec::new(),
+            missing_files: Vec::new(),
+            extra_generated_files: Vec::new(),
+            findings: invalid_workflows,
+        });
+    }
+
+    let backend = if marked.is_empty() {
+        resolve_configured_ci_backend(&config, forge.as_ref())?
+    } else {
+        infer_ci_target(&marked)?
+    };
+    let expected = infer_expected_ci_files_for_backend(workspace_root, &config, &marked, backend)?
         .into_iter()
         .map(|file| (file.relative_path, file.content))
         .collect::<BTreeMap<_, _>>();
+    if marked.is_empty() && expected.is_empty() {
+        return Ok(CiAudit {
+            status: FeatureStatus::Absent,
+            provider: None,
+            platform: None,
+            forge,
+            changed_files: Vec::new(),
+            missing_files: Vec::new(),
+            extra_generated_files: Vec::new(),
+            findings: invalid_workflows,
+        });
+    }
     let mut actual = marked
         .iter()
         .map(|file| {
@@ -666,9 +707,28 @@ pub fn audit_ci(workspace_root: &Path) -> Result<CiAudit> {
     missing_files.sort();
     extra_generated_files.sort();
 
+    let has_invalid_workflow = !invalid_workflows.is_empty();
+    let mut findings = invalid_workflows;
+    for path in &missing_files {
+        findings.push(AuditFinding::MissingGeneratedFile { path: path.clone() });
+    }
+    for path in &changed_files {
+        findings.push(AuditFinding::Drift { path: path.clone() });
+    }
+    for path in &extra_generated_files {
+        findings.push(AuditFinding::ExtraGeneratedFile { path: path.clone() });
+    }
+    let mut has_forge_mismatch = false;
+    if let Some(mismatch) = crate::ci_audit::forge_mismatch_finding(forge.as_ref(), backend) {
+        has_forge_mismatch = true;
+        findings.push(mismatch);
+    }
+
     let status = if !changed_files.is_empty()
         || !missing_files.is_empty()
         || !extra_generated_files.is_empty()
+        || has_invalid_workflow
+        || has_forge_mismatch
     {
         FeatureStatus::Drift
     } else if !unmarked.is_empty() {
@@ -686,10 +746,103 @@ pub fn audit_ci(workspace_root: &Path) -> Result<CiAudit> {
             // Crow. `provider` now carries the explicit fact separately.
             CiProvider::Crow => "crow".to_owned(),
         }),
+        forge,
         changed_files,
         missing_files,
         extra_generated_files,
+        findings,
     })
+}
+
+/// Infallible structured CI audit that captures configuration and target errors
+/// as [`AuditFinding::UnsupportedConfig`] while still reporting forge identity
+/// and workflow YAML syntax errors.
+pub fn audit_ci_with_findings(workspace_root: &Path) -> CiAudit {
+    match audit_ci(workspace_root) {
+        Ok(audit) => audit,
+        Err(error) => {
+            let forge = crate::ci_audit::resolve_forge_identity(workspace_root);
+            let mut findings = collect_workflow_files(workspace_root)
+                .map(|workflows| crate::ci_audit::validate_workflows(&workflows))
+                .unwrap_or_default();
+            findings.push(AuditFinding::UnsupportedConfig {
+                source: crate::ci_audit::detect_config_source(workspace_root),
+                message: format!("{error:#}"),
+            });
+            CiAudit {
+                status: FeatureStatus::Drift,
+                provider: None,
+                platform: None,
+                forge,
+                changed_files: Vec::new(),
+                missing_files: Vec::new(),
+                extra_generated_files: Vec::new(),
+                findings,
+            }
+        }
+    }
+}
+
+fn resolve_configured_ci_backend(
+    config: &ProjectConfig,
+    forge: Option<&ForgeIdentity>,
+) -> Result<CiBackend> {
+    let provider = config.ci.provider.unwrap_or_else(|| {
+        if config
+            .prebuild
+            .as_ref()
+            .is_some_and(crate::config::PrebuildConfig::runs_on_crow)
+        {
+            CiProvider::Crow
+        } else {
+            CiProvider::Actions
+        }
+    });
+    let template_platform = if provider == CiProvider::Actions {
+        infer_workflow_template_platform(config)?
+    } else {
+        None
+    };
+    let platform = config.ci.platform.unwrap_or_else(|| {
+        if provider == CiProvider::Crow {
+            Platform::Forgejo
+        } else if let Some(platform) = template_platform {
+            platform
+        } else if config.monorepo.is_some()
+            || config.review.is_some()
+            || config.review_policy.is_some()
+        {
+            Platform::Github
+        } else if let Some(platform) = forge.and_then(|identity| identity.forge.as_platform()) {
+            platform
+        } else {
+            Platform::Forgejo
+        }
+    });
+    CiBackend::from_parts(provider, platform)
+}
+
+fn infer_workflow_template_platform(config: &ProjectConfig) -> Result<Option<Platform>> {
+    if config.ci.workflow_templates.is_empty() {
+        return Ok(None);
+    }
+    crate::render::workflow_templates::validate_config(&config.ci)?;
+    let declares = |directory: &str| {
+        config
+            .ci
+            .workflow_templates
+            .keys()
+            .any(|output| Path::new(output).parent() == Some(Path::new(directory)))
+    };
+    let platform = match (
+        declares(".forgejo/workflows"),
+        declares(".github/workflows"),
+    ) {
+        (true, false) => Platform::Forgejo,
+        (false, true) => Platform::Github,
+        _ => bail!("mixed workflow template platforms in configuration"),
+    };
+    Ok(Some(platform))
 }
 
 pub fn uses_simit_features(features: &BTreeMap<String, FeatureStatus>) -> bool {
@@ -1063,8 +1216,17 @@ fn infer_expected_ci_files(
     marked: &[WorkflowFile],
 ) -> Result<Vec<project::GeneratedFile>> {
     let config = ProjectConfig::load(workspace_root)?;
+    let backend = infer_ci_target(marked)?;
+    infer_expected_ci_files_for_backend(workspace_root, &config, marked, backend)
+}
+
+fn infer_expected_ci_files_for_backend(
+    workspace_root: &Path,
+    config: &ProjectConfig,
+    marked: &[WorkflowFile],
+    backend: CiBackend,
+) -> Result<Vec<project::GeneratedFile>> {
     if !config.ci.workflow_templates.is_empty() {
-        let backend = infer_ci_target(marked)?;
         crate::render::workflow_templates::validate_backend(
             &config.ci,
             config.ci.provider.unwrap_or(backend.provider()),
@@ -1088,12 +1250,15 @@ fn infer_expected_ci_files(
     let mut files = if primary.is_empty()
         && (config.review.is_some() || config.review_policy.is_some())
         && config.ci.workflow_templates.is_empty()
+        && config.ci == crate::config::CiConfig::default()
+        && config.monorepo.is_none()
+        && config.prebuild.is_none()
     {
         Vec::new()
     } else {
         // Template paths identify the backend, but their bodies must not infer
         // built-in packages, checks or runners, even when every built-in is missing.
-        infer_expected_primary_ci_files(workspace_root, &primary, infer_ci_target(marked)?)?
+        infer_expected_primary_ci_files(workspace_root, &primary, backend)?
     };
     if let Some(review) = config.review.as_ref() {
         files.extend(crate::review::generation::files(review)?);
@@ -1723,7 +1888,9 @@ fn infer_expected_crow_files(
         Some(&inference),
     )?;
     let packages = cargo::select_packages(&metadata, &resolved.packages, resolved.workspace)?;
-    let format = if marked.iter().any(|workflow| {
+    let format = if marked.is_empty() {
+        config.ci.crow.format
+    } else if marked.iter().any(|workflow| {
         workflow
             .relative_path
             .extension()

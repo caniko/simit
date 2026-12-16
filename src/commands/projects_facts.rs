@@ -30,7 +30,7 @@ pub fn run(args: ProjectsFactsArgs) -> Result<()> {
     } else {
         args.paths.into_iter().map(PathBuf::from).collect()
     };
-    let mut facts = Facts::default();
+    let mut facts = Facts::new();
     for path in &paths {
         facts.observe(path, args.eval_flake);
     }
@@ -68,11 +68,22 @@ struct Node {
     blockers: Vec<Value>,
 }
 
-#[derive(Default)]
 struct Facts {
     nodes: BTreeMap<String, Node>,
     edges: BTreeSet<(String, String, &'static str)>,
     errors: Vec<Value>,
+    forge_policy: crate::ci_audit::ForgePolicy,
+}
+
+impl Facts {
+    fn new() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            edges: BTreeSet::new(),
+            errors: Vec::new(),
+            forge_policy: crate::ci_audit::ForgePolicy::load(),
+        }
+    }
 }
 
 /// Simit references found in one file.
@@ -218,23 +229,14 @@ impl Facts {
         }
         let host = coordinate.split('/').next().unwrap_or_default().to_owned();
         let target = registry::infer_project_ci_target(&root);
-        // ponytail: public hosts by name; any other host takes the platform its
-        // committed CI targets, else stays unknown. Read operator forge policy
-        // if that guess stops holding.
-        let forge = match (host.as_str(), &target) {
-            ("github.com", _) => "github",
-            ("gitlab.com", _) => "gitlab",
-            ("codeberg.org", _) => "forgejo",
-            (_, Ok(Some(backend))) => backend.platform().as_str(),
-            _ => "unknown",
-        };
+        let forge = self.forge_policy.resolve_host(&host).as_str();
         let mut attrs = Attrs::from([("forge", json!(forge)), ("forgeHost", json!(host))]);
         let mut blockers = Vec::new();
         match target {
             Ok(Some(backend)) => {
                 let platform = backend.platform().as_str();
                 let target = format!("{}/{platform}", backend.provider().as_str());
-                if platform != forge {
+                if forge != "unknown" && platform != forge {
                     blockers.push(blocker(
                         "provider-mismatch",
                         format!("{target} CI cannot run on {host}"),
@@ -698,26 +700,43 @@ impl Facts {
                 format!("repo:{coordinate}")
             };
             let crow = file.relative_path.starts_with(".crow");
-            let shape = workflow_shape(&file.content, crow);
-            let mut attrs = Attrs::from([
+            let is_jsonnet = file
+                .relative_path
+                .extension()
+                .is_some_and(|ext| ext == "jsonnet");
+            let is_gitlab = file.relative_path == Path::new(".gitlab-ci.yml");
+            let mut workflow_blockers = Vec::new();
+            let shape = if is_jsonnet {
+                Shape::empty()
+            } else {
+                match crate::ci_audit::parse_workflow_yaml(&file.relative_path, &file.content) {
+                    Ok(_) if is_gitlab => Shape::empty(),
+                    Ok(document) => workflow_shape_from_document(&document, crow),
+                    Err(err) => {
+                        self.errors.push(json!({
+                            "subject": id,
+                            "code": "invalid-workflow",
+                            "path": err.path.display().to_string(),
+                            "line": err.line,
+                            "column": err.column,
+                            "message": err.message,
+                        }));
+                        workflow_blockers.push(blocker("invalid-workflow", err.display_summary()));
+                        Shape::empty()
+                    }
+                }
+            };
+            let attrs = Attrs::from([
                 ("path", json!(path)),
                 ("generated", json!(file.marked)),
                 ("triggers", shape.triggers),
                 ("labels", json!(shape.labels)),
                 ("steps", json!(shape.steps)),
             ]);
-            // Jsonnet and GitLab CI need evaluation; their triggers stay unknown.
-            if file
-                .relative_path
-                .extension()
-                .is_some_and(|ext| ext == "jsonnet")
-                || file.relative_path == Path::new(".gitlab-ci.yml")
-            {
-                attrs.insert("triggers", Value::Null);
-            }
-            self.node(id.clone(), "workflow", attrs);
+            self.node(id.clone(), "workflow", attrs)
+                .blockers
+                .extend(workflow_blockers);
             self.edges.insert((owner, id.clone(), "contains"));
-            // Crow label maps select agents; they are not runner pools.
             if !crow {
                 let host = if file.relative_path.starts_with(".github") {
                     "github.com"
@@ -1295,20 +1314,33 @@ fn runs_on_labels(value: Option<&serde_yaml::Value>) -> Vec<String> {
     }
 }
 
+impl Shape {
+    fn empty() -> Self {
+        Self {
+            triggers: Value::Null,
+            labels: BTreeSet::new(),
+            steps: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn workflow_shape(
+    path: &Path,
+    content: &str,
+    crow: bool,
+) -> std::result::Result<Shape, crate::ci_audit::WorkflowYamlError> {
+    let document = crate::ci_audit::parse_workflow_yaml(path, content)?;
+    Ok(workflow_shape_from_document(&document, crow))
+}
+
 /// Triggers (`events`, plus the push `branches` filter, empty when push runs
 /// on every branch, and any `branchesIgnore` exclusions), runner labels and step names of an Actions or Crow
-/// workflow. A file that does not parse reports `triggers: null`.
+/// workflow parsed from a valid YAML document.
 // ponytail: top-level triggers only; per-step Crow `when` and YAML merge keys
 // are ignored. Evaluate them if budget estimates need that precision.
-fn workflow_shape(content: &str, crow: bool) -> Shape {
-    let mut shape = Shape {
-        triggers: Value::Null,
-        labels: BTreeSet::new(),
-        steps: Vec::new(),
-    };
-    let Ok(document) = serde_yaml::from_str::<serde_yaml::Value>(content) else {
-        return shape;
-    };
+fn workflow_shape_from_document(document: &serde_yaml::Value, crow: bool) -> Shape {
+    let mut shape = Shape::empty();
     let mut events = BTreeSet::new();
     let mut branches = BTreeSet::new();
     let mut ignored = BTreeSet::new();
@@ -1976,9 +2008,11 @@ mod tests {
     #[test]
     fn workflow_shapes_read_triggers_labels_and_steps() {
         let crow = workflow_shape(
+            Path::new(".crow/build.yaml"),
             "when:\n  - event: pull_request\n  - event: push\n    branch: ${CI_REPO_DEFAULT_BRANCH}\nlabels:\n  platform: linux/amd64\nsteps:\n  test:\n    image: rust\n",
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(
             crow.triggers,
             json!({"events": ["pull_request", "push"], "branches": ["${CI_REPO_DEFAULT_BRANCH}"]})
@@ -1988,14 +2022,21 @@ mod tests {
             BTreeSet::from(["platform=linux/amd64".to_owned()])
         );
         assert_eq!(crow.steps, ["test"]);
-        let everywhere = workflow_shape("steps:\n  - name: build\n", true);
+        let everywhere = workflow_shape(
+            Path::new(".crow/build.yaml"),
+            "steps:\n  - name: build\n",
+            true,
+        )
+        .unwrap();
         assert_eq!(everywhere.triggers["branches"], json!([]));
         assert_eq!(everywhere.steps, ["build"]);
 
         let actions = workflow_shape(
+            Path::new(".github/workflows/ci.yaml"),
             "on:\n  push:\n    branches: [trunk]\n    tags: ['*']\n  pull_request:\n  workflow_dispatch:\njobs:\n  test:\n    runs-on: [self-hosted, atlas]\n    steps:\n      - name: Test\n        run: cargo test\n      - run: unnamed\n  matrix:\n    runs-on: ${{ matrix.os }}\n",
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(
             actions.triggers,
             json!({"events": ["manual", "pull_request", "push", "tag"], "branches": ["trunk"]})
@@ -2006,22 +2047,36 @@ mod tests {
         );
         assert_eq!(actions.steps, ["Test"]);
         assert_eq!(
-            workflow_shape("on: [push, pull_request]\n", false).triggers,
+            workflow_shape(
+                Path::new(".github/workflows/ci.yaml"),
+                "on: [push, pull_request]\n",
+                false
+            )
+            .unwrap()
+            .triggers,
             json!({"events": ["pull_request", "push"], "branches": []})
         );
-        assert!(
-            workflow_shape("{ not: yaml: here", false)
-                .triggers
-                .is_null()
-        );
+        let err = workflow_shape(
+            Path::new(".github/workflows/ci.yaml"),
+            "{ not: yaml: here",
+            false,
+        )
+        .err()
+        .expect("invalid YAML must return structured error instead of null triggers");
+        assert_eq!(err.path, PathBuf::from(".github/workflows/ci.yaml"));
+        assert!(err.line.is_some());
+        assert!(err.column.is_some());
+        assert_ne!(err.message, "");
     }
 
     #[test]
     fn workflow_shapes_read_runner_mappings_block_lists_and_exclusions() {
         let actions = workflow_shape(
+            Path::new(".github/workflows/ci.yaml"),
             "on:\n  push:\n    branches-ignore: [gh-pages]\njobs:\n  grouped:\n    runs-on:\n      group: atlas-pool\n      labels: [nix]\n  listed:\n    runs-on:\n      - self-hosted\n      - linux\n",
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(
             actions.triggers,
             json!({"events": ["push"], "branches": [], "branchesIgnore": ["gh-pages"]})
@@ -2031,9 +2086,11 @@ mod tests {
             BTreeSet::from(["group=atlas-pool", "linux", "nix", "self-hosted"].map(String::from))
         );
         let crow = workflow_shape(
+            Path::new(".crow/build.yaml"),
             "when:\n  - event: push\n    branch:\n      exclude: [simit/update/*]\n",
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(
             crow.triggers,
             json!({"events": ["push"], "branches": [], "branchesIgnore": ["simit/update/*"]})

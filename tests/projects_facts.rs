@@ -242,7 +242,7 @@ fn fixtures(root: &Path) {
         &format!("{MARKER}\n#!/bin/sh\n"),
     );
 
-    // Self-hosted hosts take the forge of their committed CI, else stay unknown.
+    // Unconfigured self-hosted hosts stay unknown regardless of committed CI directories.
     let ghe = checkout(root, "ghe", "https://git.example.com/example/ghe");
     package(&ghe, "ghe", "");
     write(
