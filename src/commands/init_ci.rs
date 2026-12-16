@@ -2236,6 +2236,20 @@ fn generated_workflow_marker_present(content: &str) -> bool {
     ci::is_generated_workflow_marker(content)
 }
 
+fn is_review_only_config(cfg: &ProjectConfig) -> bool {
+    cfg.review.is_some()
+        && cfg.review_policy.is_none()
+        && cfg.ci == crate::config::CiConfig::default()
+        && cfg.monorepo.is_none()
+        && cfg.prebuild.is_none()
+}
+
+fn is_review_only_snapshots(snapshots: &[WorkflowSnapshot]) -> bool {
+    snapshots
+        .iter()
+        .all(|snapshot| crate::review::generation::is_review_path(&snapshot.relative_path))
+}
+
 pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Option<String>> {
     if let Ok(content) = fs::read_to_string(workspace_root.join(".gitlab-ci.yml"))
         && generated_workflow_marker_present(&content)
@@ -2251,6 +2265,9 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
                 continue;
             }
             let cfg = ProjectConfig::load(workspace_root).unwrap_or_default();
+            if is_review_only_config(&cfg) && is_review_only_snapshots(&snapshots) {
+                return Ok(Some("simit init ci --review-only".to_owned()));
+            }
             let mut command = format!(
                 "simit init ci --platform {} --runtime nix",
                 platform.as_str()
@@ -2295,7 +2312,20 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
                 if !crate::ci_audit::has_explicit_ci_config(&cfg) {
                     return Ok(None);
                 }
-                let provider = cfg.ci.provider.unwrap_or(CiProvider::Actions);
+                if is_review_only_config(&cfg) {
+                    return Ok(Some("simit init ci --review-only".to_owned()));
+                }
+                let provider = cfg.ci.provider.unwrap_or_else(|| {
+                    if cfg
+                        .prebuild
+                        .as_ref()
+                        .is_some_and(crate::config::PrebuildConfig::runs_on_crow)
+                    {
+                        CiProvider::Crow
+                    } else {
+                        CiProvider::Actions
+                    }
+                });
                 if provider == CiProvider::Crow {
                     let format = if cfg.ci.crow.format == CrowWorkflowFormat::Jsonnet {
                         " --crow-format jsonnet"
@@ -2307,6 +2337,12 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
                 let platform = cfg
                     .ci
                     .platform
+                    .or_else(|| {
+                        (cfg.monorepo.is_some()
+                            || cfg.review.is_some()
+                            || cfg.review_policy.is_some())
+                        .then_some(Platform::Github)
+                    })
                     .or_else(|| {
                         crate::ci_audit::resolve_forge_identity(workspace_root)
                             .and_then(|identity| identity.forge.as_platform())
@@ -2358,6 +2394,9 @@ pub(crate) fn project_regeneration_command(workspace_root: &Path) -> Result<Opti
     };
 
     let cfg = ProjectConfig::load(workspace_root)?;
+    if is_review_only_config(&cfg) && is_review_only_snapshots(&snapshots) {
+        return Ok(Some("simit init ci --review-only".to_owned()));
+    }
     let inference = CiInference::from_workflows(&snapshots)?;
     let mut resolved = ResolvedCiInputs::resolve(
         workspace_root,

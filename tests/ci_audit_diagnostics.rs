@@ -462,3 +462,230 @@ fn forge_resolution_supports_canix_project_tree_policy_and_cargo_metadata_fallba
     assert_eq!(forge.host, "git.tartanoglu.com");
     assert_eq!(forge.source, ForgeIdentitySource::CargoMetadata);
 }
+
+#[test]
+fn forge_mismatch_fails_audit_even_when_generated_files_match() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_git_repo(root, "ssh://git@codefloe.com/caniko/matched-mismatch.git");
+    write_file(root, "flake.nix", "{ outputs = _: { checks = {}; }; }\n");
+    write_file(
+        root,
+        "simit.toml",
+        "[ci]\nprovider = \"actions\"\nplatform = \"github\"\nruntime = \"nix\"\nrunner = \"ubuntu-24.04\"\n",
+    );
+    let init = run_simit(
+        root,
+        &[
+            "init",
+            "ci",
+            "--platform",
+            "github",
+            "--runtime",
+            "nix",
+            "--runner",
+            "ubuntu-24.04",
+        ],
+    );
+    assert!(init.status.success(), "{init:?}");
+
+    let audit = audit_ci(root).unwrap();
+    assert_eq!(audit.changed_files, Vec::<PathBuf>::new());
+    assert_eq!(audit.missing_files, Vec::<PathBuf>::new());
+    assert_eq!(audit.extra_generated_files, Vec::<PathBuf>::new());
+    assert_eq!(audit.status, FeatureStatus::Drift);
+    assert!(
+        audit
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, AuditFinding::ForgeMismatch { .. })),
+        "expected ForgeMismatch finding, got {:?}",
+        audit.findings
+    );
+
+    let audit_out = run_simit(root, &["projects", "audit", "--json", "."]);
+    assert!(
+        !audit_out.status.success(),
+        "projects audit must fail on forge mismatch even when generated files match"
+    );
+    let report: AuditReport = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(report.projects[0].ci_status, FeatureStatus::Drift);
+
+    // Delegated qualification on a CodeFloe repo must also fail with ForgeMismatch.
+    let delegated = TempDir::new().unwrap();
+    let droot = delegated.path();
+    init_git_repo(
+        droot,
+        "ssh://git@codefloe.com/caniko/delegated-mismatch.git",
+    );
+    write_file(droot, "flake.nix", "{ outputs = _: { checks = {}; }; }\n");
+    write_file(
+        droot,
+        "simit.toml",
+        "[ci]\nqualified_by = \"caniko/harbor\"\n",
+    );
+    let delegated_audit = audit_ci(droot).unwrap();
+    assert_eq!(delegated_audit.status, FeatureStatus::Drift);
+    assert!(
+        delegated_audit
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, AuditFinding::ForgeMismatch { .. }))
+    );
+}
+
+#[test]
+fn missing_workflows_infer_backend_from_declared_template_outputs() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"tpl-missing\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(root, "src/lib.rs", "pub fn ok() -> bool { true }\n");
+    write_file(
+        root,
+        "templates/custom.yaml",
+        "name: Custom\non:\n  push:\njobs:\n  check:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+    );
+    write_file(
+        root,
+        "simit.toml",
+        "[ci.workflow_templates]\n\".github/workflows/custom.yaml\" = \"templates/custom.yaml\"\n",
+    );
+
+    let audit = audit_ci(root).unwrap();
+    assert_eq!(audit.status, FeatureStatus::Drift);
+    assert_eq!(audit.platform.as_deref(), Some("github"));
+    assert!(
+        audit
+            .missing_files
+            .contains(&PathBuf::from(".github/workflows/custom.yaml")),
+        "expected missing template workflow, got {:?}",
+        audit.missing_files
+    );
+    assert!(
+        !audit
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, AuditFinding::UnsupportedConfig { .. })),
+        "must not report UnsupportedConfig when template path identifies GitHub: {:?}",
+        audit.findings
+    );
+
+    let audit_out = run_simit(root, &["projects", "audit", "--json", "."]);
+    assert!(!audit_out.status.success());
+    let report: AuditReport = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert!(
+        report.projects[0].errors.is_empty(),
+        "unexpected tool errors: {:?}",
+        report.projects[0].errors
+    );
+}
+
+#[test]
+fn crow_jsonnet_config_with_zero_workflows_reports_missing_jsonnet_files() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"crow-jsonnet-missing\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(root, "src/lib.rs", "pub fn ok() -> bool { true }\n");
+    write_file(
+        root,
+        "simit.toml",
+        "[ci]\nprovider = \"crow\"\n\n[ci.crow]\nformat = \"jsonnet\"\n",
+    );
+
+    let audit = audit_ci(root).unwrap();
+    assert_eq!(audit.status, FeatureStatus::Drift);
+    assert_eq!(audit.provider, Some(CiProvider::Crow));
+    assert_ne!(audit.missing_files, Vec::<PathBuf>::new());
+    assert!(
+        audit
+            .missing_files
+            .iter()
+            .all(|path| path.extension().is_some_and(|ext| ext == "jsonnet")),
+        "expected missing .jsonnet Crow workflows, got {:?}",
+        audit.missing_files
+    );
+}
+
+#[test]
+fn review_only_client_repo_missing_workflows_emits_review_only_repair_command() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_git_repo(root, "https://github.com/caniko/review-client-only.git");
+    let config = format!(
+        "[review]\nrole='client'\ncontroller='caniko/nixpkgs-review-gha'\nrevision='{}'\nrequest='{}'\n",
+        "a".repeat(40),
+        serde_json::to_string(&simit::review::contract::example()).unwrap()
+    );
+    write_file(root, "simit.toml", &config);
+
+    let audit_out = run_simit(root, &["projects", "audit", "--json", "."]);
+    assert!(!audit_out.status.success());
+    let report: AuditReport = serde_json::from_slice(&audit_out.stdout).unwrap();
+    let project = &report.projects[0];
+    assert!(project.applicable);
+    assert_eq!(project.ci_status, FeatureStatus::Drift);
+    assert!(
+        project
+            .missing_files
+            .iter()
+            .any(|path| path == ".github/workflows/review-client.yml"),
+        "expected missing review-client.yml, got {:?}",
+        project.missing_files
+    );
+    assert_eq!(
+        project.regenerate_command.as_deref(),
+        Some("simit init ci --review-only")
+    );
+    assert!(
+        project.errors.is_empty(),
+        "unexpected tool errors: {:?}",
+        project.errors
+    );
+
+    // Running the suggested repair command restores the missing workflow cleanly.
+    let repair = run_simit(root, &["init", "ci", "--review-only"]);
+    assert!(repair.status.success(), "{repair:?}");
+    let after_out = run_simit(root, &["projects", "audit", "--json", "."]);
+    assert!(after_out.status.success(), "{after_out:?}");
+    let after_report: AuditReport = serde_json::from_slice(&after_out.stdout).unwrap();
+    assert_eq!(after_report.projects[0].ci_status, FeatureStatus::Managed);
+    assert_eq!(
+        after_report.projects[0].regenerate_command.as_deref(),
+        Some("simit init ci --review-only")
+    );
+
+    // A review-only controller repo with flake.nix also preserves `--review-only`
+    // both before and after generation.
+    let ctrl = TempDir::new().unwrap();
+    let croot = ctrl.path();
+    init_git_repo(
+        croot,
+        "https://github.com/caniko/review-controller-only.git",
+    );
+    write_file(croot, "flake.nix", "{}\n");
+    write_file(croot, "simit.toml", "[review]\nrole = 'controller'\n");
+    let ctrl_before = run_simit(croot, &["projects", "audit", "--json", "."]);
+    assert!(!ctrl_before.status.success());
+    let ctrl_before_report: AuditReport = serde_json::from_slice(&ctrl_before.stdout).unwrap();
+    assert_eq!(
+        ctrl_before_report.projects[0].regenerate_command.as_deref(),
+        Some("simit init ci --review-only")
+    );
+    let ctrl_repair = run_simit(croot, &["init", "ci", "--review-only"]);
+    assert!(ctrl_repair.status.success(), "{ctrl_repair:?}");
+    let ctrl_after = run_simit(croot, &["projects", "audit", "--json", "."]);
+    assert!(ctrl_after.status.success(), "{ctrl_after:?}");
+    let ctrl_after_report: AuditReport = serde_json::from_slice(&ctrl_after.stdout).unwrap();
+    assert_eq!(
+        ctrl_after_report.projects[0].regenerate_command.as_deref(),
+        Some("simit init ci --review-only")
+    );
+}

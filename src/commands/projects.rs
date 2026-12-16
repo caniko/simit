@@ -18,6 +18,7 @@ use crate::cli::{
     ProjectsRegenerateArgs, ProjectsScanArgs, ProjectsShowArgs, ProjectsSort,
 };
 use crate::commands::init_ci;
+use crate::config::ProjectConfig;
 use crate::registry::{
     self, DiscoverOptions, DiscoverReport, FeatureStatus, ProjectEntry, Registry,
 };
@@ -346,7 +347,9 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
         let applicable = path.join("Cargo.toml").is_file()
             || path.join("pyproject.toml").is_file()
             || path.join("uv.lock").is_file()
-            || path.join("flake.nix").is_file();
+            || path.join("flake.nix").is_file()
+            || ProjectConfig::load(path.as_std_path())
+                .is_ok_and(|config| ci_audit::has_explicit_ci_config(&config));
         let forge = ci_audit::resolve_forge_identity(path.as_std_path());
         let mut project = AuditProject {
             path: path.clone(),
@@ -414,12 +417,14 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
             project.findings = ci_audit::validate_workflows(&workflows);
         }
 
-        let has_invalid_workflow = project
-            .findings
-            .iter()
-            .any(|finding| matches!(finding, AuditFinding::InvalidWorkflow { .. }));
+        let has_actionable_finding = project.findings.iter().any(|finding| {
+            matches!(
+                finding,
+                AuditFinding::InvalidWorkflow { .. } | AuditFinding::ForgeMismatch { .. }
+            )
+        });
         if (project.applicable && project.ci_status != FeatureStatus::Managed)
-            || has_invalid_workflow
+            || has_actionable_finding
         {
             attention += 1;
         }

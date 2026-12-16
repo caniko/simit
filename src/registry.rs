@@ -588,10 +588,12 @@ pub fn audit_ci(workspace_root: &Path) -> Result<CiAudit> {
         }
         return Ok(CiAudit {
             status: if stale.is_empty()
-                && !findings
-                    .iter()
-                    .any(|finding| matches!(finding, AuditFinding::InvalidWorkflow { .. }))
-            {
+                && !findings.iter().any(|finding| {
+                    matches!(
+                        finding,
+                        AuditFinding::InvalidWorkflow { .. } | AuditFinding::ForgeMismatch { .. }
+                    )
+                }) {
                 FeatureStatus::Managed
             } else {
                 FeatureStatus::Drift
@@ -716,7 +718,9 @@ pub fn audit_ci(workspace_root: &Path) -> Result<CiAudit> {
     for path in &extra_generated_files {
         findings.push(AuditFinding::ExtraGeneratedFile { path: path.clone() });
     }
+    let mut has_forge_mismatch = false;
     if let Some(mismatch) = crate::ci_audit::forge_mismatch_finding(forge.as_ref(), backend) {
+        has_forge_mismatch = true;
         findings.push(mismatch);
     }
 
@@ -724,6 +728,7 @@ pub fn audit_ci(workspace_root: &Path) -> Result<CiAudit> {
         || !missing_files.is_empty()
         || !extra_generated_files.is_empty()
         || has_invalid_workflow
+        || has_forge_mismatch
     {
         FeatureStatus::Drift
     } else if !unmarked.is_empty() {
@@ -793,9 +798,16 @@ fn resolve_configured_ci_backend(
             CiProvider::Actions
         }
     });
+    let template_platform = if provider == CiProvider::Actions {
+        infer_workflow_template_platform(config)?
+    } else {
+        None
+    };
     let platform = config.ci.platform.unwrap_or_else(|| {
         if provider == CiProvider::Crow {
             Platform::Forgejo
+        } else if let Some(platform) = template_platform {
+            platform
         } else if config.monorepo.is_some()
             || config.review.is_some()
             || config.review_policy.is_some()
@@ -808,6 +820,29 @@ fn resolve_configured_ci_backend(
         }
     });
     CiBackend::from_parts(provider, platform)
+}
+
+fn infer_workflow_template_platform(config: &ProjectConfig) -> Result<Option<Platform>> {
+    if config.ci.workflow_templates.is_empty() {
+        return Ok(None);
+    }
+    crate::render::workflow_templates::validate_config(&config.ci)?;
+    let declares = |directory: &str| {
+        config
+            .ci
+            .workflow_templates
+            .keys()
+            .any(|output| Path::new(output).parent() == Some(Path::new(directory)))
+    };
+    let platform = match (
+        declares(".forgejo/workflows"),
+        declares(".github/workflows"),
+    ) {
+        (true, false) => Platform::Forgejo,
+        (false, true) => Platform::Github,
+        _ => bail!("mixed workflow template platforms in configuration"),
+    };
+    Ok(Some(platform))
 }
 
 pub fn uses_simit_features(features: &BTreeMap<String, FeatureStatus>) -> bool {
@@ -1216,6 +1251,8 @@ fn infer_expected_ci_files_for_backend(
         && (config.review.is_some() || config.review_policy.is_some())
         && config.ci.workflow_templates.is_empty()
         && config.ci == crate::config::CiConfig::default()
+        && config.monorepo.is_none()
+        && config.prebuild.is_none()
     {
         Vec::new()
     } else {
@@ -1851,7 +1888,9 @@ fn infer_expected_crow_files(
         Some(&inference),
     )?;
     let packages = cargo::select_packages(&metadata, &resolved.packages, resolved.workspace)?;
-    let format = if marked.iter().any(|workflow| {
+    let format = if marked.is_empty() {
+        config.ci.crow.format
+    } else if marked.iter().any(|workflow| {
         workflow
             .relative_path
             .extension()
