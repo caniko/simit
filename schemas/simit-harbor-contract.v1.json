@@ -1,0 +1,522 @@
+{
+  "schema_version": "1",
+  "contract_id": "simit-harbor-compatibility",
+  "active_default_profile": "v1-inline",
+  "target_profile": "v2-gitlink",
+  "profiles": {
+    "v1-inline": {
+      "contract_version": 1,
+      "status": "active-default",
+      "layout": "inline",
+      "harbor_repository": "https://github.com/caniko/harbor.git",
+      "harbor_ref": "feat/harbor-monorepo-components",
+      "harbor_rev": "7d99eb50c52d0a941e2996b97c469b32a7657ef4",
+      "nar_hash": "sha256-fYMXLWUMFBvhplWqSmqt9qnZ9WLpuDKORgQE2wAAd7A=",
+      "fetch": {
+        "scheme": "git+https",
+        "requires_submodules": false,
+        "submodule_query_param": null,
+        "self_submodules_declared": false,
+        "min_nix_for_self_submodules": null,
+        "forbidden_fetchers": [],
+        "required_input_url": "git+https://github.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev=7d99eb50c52d0a941e2996b97c469b32a7657ef4",
+        "recommended_follows": {
+          "nixpkgs": "harbor/nixpkgs",
+          "rust-overlay": "harbor/rust-overlay",
+          "crane": "harbor/crane"
+        },
+        "rust_follows": {
+          "nixpkgs": "harbor/nixpkgs",
+          "rust-overlay": "harbor/rust-overlay",
+          "crane": "harbor/crane"
+        },
+        "python_follows": {}
+      },
+      "components": {
+        "namespaces": {
+          "core": "harbor.lib.core",
+          "rust": "harbor.lib.rust",
+          "python": "harbor.lib.python",
+          "javascript": "harbor.lib.javascript",
+          "go": "harbor.lib.go",
+          "android": "harbor.lib.android",
+          "tex": "harbor.lib.tex",
+          "docs": "harbor.lib.docs",
+          "database": "harbor.lib.database",
+          "cad": "harbor.lib.cad",
+          "llm": "harbor.lib.llm",
+          "evm": "harbor.lib.blockchain.evm",
+          "solana": "harbor.lib.blockchain.solana",
+          "ntt": "harbor.lib.blockchain.ntt",
+          "macos-sdk": "harbor.lib.pins.macosSdk"
+        },
+        "gitlink_components": [],
+        "inline_components": [
+          "android",
+          "cad",
+          "core",
+          "database",
+          "evm",
+          "go",
+          "javascript",
+          "llm",
+          "macos-sdk",
+          "ntt",
+          "projects",
+          "python",
+          "rust",
+          "solana",
+          "tex"
+        ],
+        "legacy_aliases": {
+          "harbor-meta": "components.core",
+          "meta-harbor": "components.core",
+          "harbor-rs": "components.rust",
+          "rs-harbor": "components.rust",
+          "harbor-py": "components.python",
+          "py-harbor": "components.python",
+          "harbor-android": "components.android"
+        }
+      },
+      "toolchains": {
+        "rust": {
+          "lib_namespace": "harbor.lib.rust",
+          "required_apis": [
+            "mkToolchain",
+            "mkCross",
+            "mkCrossPackages",
+            "mkDevShell",
+            "mkDevShells",
+            "mkDocsShell",
+            "mkBuildCachePolicy"
+          ],
+          "optional_apis": [
+            "mkCrossPackageOutputs",
+            "mkBinaryRelease",
+            "mkPortableBinaryRelease",
+            "mkReleaseArchive",
+            "mkReleaseBundle",
+            "mkWasmToolchain",
+            "resolveWasmBindgenCli"
+          ],
+          "profiles": ["stable", "nightly"],
+          "pinned_channels": {
+            "stable": "1.98.1",
+            "nightly": "nightly-2026-09-15"
+          },
+          "msrv_manifest_file": "rust-toolchain-msrv.toml",
+          "requires_consumer_rust_overlay": true,
+          "supported_cross_targets": [
+            "native",
+            "aarch64-linux",
+            "windows",
+            "x86_64-linux-musl",
+            "aarch64-linux-musl",
+            "darwin-x86_64",
+            "darwin-aarch64"
+          ]
+        },
+        "python": {
+          "lib_namespace": "harbor.lib.python",
+          "required_apis": [
+            "mkPkgs",
+            "mkUvDevShell",
+            "mkUvDevShells",
+            "mkUvAppPackage",
+            "mkUvCheckEnv",
+            "forAllSystems",
+            "forPackageSystems",
+            "allSystems",
+            "packageSystems"
+          ],
+          "optional_apis": ["mkUvHelper", "mkPythonEnv"],
+          "all_systems_contract": "nixpkgs.lib.systems.flakeExposed",
+          "package_systems": ["x86_64-linux", "aarch64-darwin"],
+          "runtime_isolation": "global-ld-library-path"
+        }
+      },
+      "formatter": {
+        "treefmt_module_output": "harbor.treefmtModules",
+        "exported_treefmt_modules": [
+          "core-nix",
+          "core-toml",
+          "rust-rust",
+          "python-python",
+          "javascript-javascript"
+        ],
+        "nightly_rustfmt_binding": "fmtToolchain = harbor.lib.rust.mkToolchain {inherit pkgs; toolchainProfile = \"nightly\";};",
+        "eval_entry_point": "treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix ...)",
+        "pre_commit_entry_point": "git-hooks.lib.${system}.run { src = ./.; hooks = import ./nix/pre-commit.nix ...; }",
+        "required_flake_outputs": ["formatter", "checks.formatting"]
+      },
+      "ci_integration": {
+        "harbor_qualification_checks": [
+          "checks.<system>.component-<component>",
+          "checks.<system>.formatting"
+        ],
+        "consumer_rust_checks": [
+          "packages.default",
+          "checks.default",
+          "checks.formatting",
+          "checks.clippy",
+          "checks.fmt"
+        ],
+        "consumer_python_checks": [
+          "packages.default",
+          "checks.flake-eval",
+          "checks.formatting",
+          "checks.offline-tests",
+          "checks.typecheck"
+        ],
+        "consumer_local_apps": [
+          "apps.local-check-fast",
+          "apps.local-check-release",
+          "apps.local-release-deploy"
+        ],
+        "monorepo_manifest": "simit.toml",
+        "cache_substituter": "https://attic.candee.baby/canix",
+        "cache_public_key": "canix:lPzPzKrmYqW5Rxa5r0uQWvCqD3S5nx0h2eCy7XD5JM8="
+      }
+    },
+    "v2-gitlink": {
+      "contract_version": 2,
+      "status": "target-upgrade",
+      "layout": "gitlink-superproject",
+      "harbor_repository": "https://github.com/caniko/harbor.git",
+      "harbor_ref": "feat/harbor-monorepo-components",
+      "harbor_rev": "3f7aeb91a4494e195bac665cf3e76b4de8c322d7",
+      "nar_hash": "sha256-79Ab+5hrxNbc/TOZG7hTM5muG4kCY9wd3l/MAY+h+MY=",
+      "fetch": {
+        "scheme": "git+https",
+        "requires_submodules": true,
+        "submodule_query_param": "submodules=1",
+        "self_submodules_declared": true,
+        "min_nix_for_self_submodules": "2.27",
+        "forbidden_fetchers": ["github:"],
+        "required_input_url": "git+https://github.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev=3f7aeb91a4494e195bac665cf3e76b4de8c322d7&submodules=1",
+        "recommended_follows": {
+          "nixpkgs": "harbor/nixpkgs",
+          "nixpkgs-darwin": "harbor/nixpkgs-darwin",
+          "rust-overlay": "harbor/rust-overlay",
+          "crane": "harbor/crane",
+          "flake-utils": "harbor/flake-utils",
+          "treefmt-nix": "harbor/treefmt-nix",
+          "git-hooks": "harbor/git-hooks"
+        },
+        "rust_follows": {
+          "nixpkgs": "harbor/nixpkgs",
+          "rust-overlay": "harbor/rust-overlay",
+          "crane": "harbor/crane",
+          "flake-utils": "harbor/flake-utils",
+          "treefmt-nix": "harbor/treefmt-nix",
+          "git-hooks": "harbor/git-hooks"
+        },
+        "python_follows": {
+          "nixpkgs": "harbor/nixpkgs",
+          "nixpkgs-darwin": "harbor/nixpkgs-darwin",
+          "treefmt-nix": "harbor/treefmt-nix",
+          "git-hooks": "harbor/git-hooks"
+        }
+      },
+      "components": {
+        "namespaces": {
+          "core": "harbor.lib.core",
+          "rust": "harbor.lib.rust",
+          "python": "harbor.lib.python",
+          "javascript": "harbor.lib.javascript",
+          "go": "harbor.lib.go",
+          "android": "harbor.lib.android",
+          "tex": "harbor.lib.tex",
+          "game": "harbor.lib.game",
+          "docs": "harbor.lib.docs",
+          "database": "harbor.lib.database",
+          "cad": "harbor.lib.cad",
+          "llm": "harbor.lib.llm",
+          "evm": "harbor.lib.blockchain.evm",
+          "solana": "harbor.lib.blockchain.solana",
+          "ntt": "harbor.lib.blockchain.ntt",
+          "macos-sdk": "harbor.lib.pins.macosSdk",
+          "tooling": "harbor.lib.tooling",
+          "lsp": "harbor.lib.lsp"
+        },
+        "gitlink_components": [
+          "android",
+          "cad",
+          "core",
+          "database",
+          "evm",
+          "game",
+          "go",
+          "javascript",
+          "llm",
+          "mcp",
+          "ntt",
+          "projects",
+          "python",
+          "rust",
+          "solana",
+          "tex"
+        ],
+        "inline_components": ["macos-sdk"],
+        "legacy_aliases": {
+          "harbor-meta": "components.core",
+          "meta-harbor": "components.core",
+          "harbor-rs": "components.rust",
+          "rs-harbor": "components.rust",
+          "harbor-py": "components.python",
+          "py-harbor": "components.python",
+          "harbor-js": "components.javascript",
+          "harbor-android": "components.android"
+        }
+      },
+      "toolchains": {
+        "rust": {
+          "lib_namespace": "harbor.lib.rust",
+          "required_apis": [
+            "mkToolchain",
+            "mkCross",
+            "mkCrossPackages",
+            "mkDevShell",
+            "mkDevShells",
+            "mkDocsShell",
+            "mkBuildCachePolicy"
+          ],
+          "optional_apis": [
+            "mkToolchainShell",
+            "mkRustLsp",
+            "mkCachePin",
+            "mkCrossPackageOutputs",
+            "mkCrossArchMuslReceipt",
+            "mkBinaryRelease",
+            "mkUpstreamBinaryPackage",
+            "mkPortableBinaryRelease",
+            "mkReleaseArchive",
+            "mkReleaseBundle",
+            "mkBinstallCheck",
+            "mkBinstallRelease",
+            "mkWasmToolchain",
+            "resolveWasmBindgenCli"
+          ],
+          "profiles": ["stable", "nightly"],
+          "pinned_channels": {
+            "stable": "1.98.1",
+            "nightly": "nightly-2026-10-11"
+          },
+          "msrv_manifest_file": "rust-toolchain-msrv.toml",
+          "requires_consumer_rust_overlay": false,
+          "supported_cross_targets": [
+            "native",
+            "aarch64-linux",
+            "windows",
+            "windows-aarch64",
+            "x86_64-linux-musl",
+            "aarch64-linux-musl",
+            "darwin-x86_64",
+            "darwin-aarch64"
+          ]
+        },
+        "python": {
+          "lib_namespace": "harbor.lib.python",
+          "required_apis": [
+            "mkPkgs",
+            "mkUvDevShell",
+            "mkUvDevShells",
+            "mkUvAppPackage",
+            "mkUvCheckEnv",
+            "forAllSystems",
+            "forPackageSystems",
+            "allSystems",
+            "packageSystems"
+          ],
+          "optional_apis": ["mkUvHelper", "mkPythonEnv", "mkPythonLsp"],
+          "all_systems_contract": [
+            "x86_64-linux",
+            "aarch64-linux",
+            "x86_64-darwin",
+            "aarch64-darwin"
+          ],
+          "package_systems": ["x86_64-linux", "aarch64-darwin"],
+          "runtime_isolation": "scoped-runtime-wrapper"
+        }
+      },
+      "formatter": {
+        "treefmt_module_output": "harbor.treefmtModules",
+        "exported_treefmt_modules": [
+          "core-nix",
+          "core-toml",
+          "core-markdown",
+          "core-shell",
+          "core-svg",
+          "rust-rust",
+          "python-python",
+          "javascript-javascript"
+        ],
+        "nightly_rustfmt_binding": "fmtToolchain = harbor.lib.rust.mkToolchain {inherit pkgs; toolchainProfile = \"nightly\";};",
+        "eval_entry_point": "treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix ...)",
+        "pre_commit_entry_point": "git-hooks.lib.${system}.run { src = ./.; hooks = import ./nix/pre-commit.nix ...; }",
+        "required_flake_outputs": ["formatter", "checks.formatting"]
+      },
+      "ci_integration": {
+        "harbor_qualification_checks": [
+          "checks.<system>.component-<component>",
+          "checks.<system>.template-contract",
+          "checks.<system>.bootstrap-inputs",
+          "checks.<system>.formatting",
+          "checks.<system>.harbor-modules",
+          "checks.<system>.harbor-lsp"
+        ],
+        "consumer_rust_checks": [
+          "packages.default",
+          "checks.default",
+          "checks.formatting",
+          "checks.clippy",
+          "checks.fmt"
+        ],
+        "consumer_python_checks": [
+          "packages.default",
+          "checks.flake-eval",
+          "checks.formatting",
+          "checks.offline-tests",
+          "checks.typecheck"
+        ],
+        "consumer_local_apps": [
+          "apps.local-check-fast",
+          "apps.local-check-release",
+          "apps.local-release-deploy"
+        ],
+        "monorepo_manifest": "simit.toml",
+        "cache_substituter": "https://attic.candee.baby/canix",
+        "cache_public_key": "canix:lPzPzKrmYqW5Rxa5r0uQWvCqD3S5nx0h2eCy7XD5JM8="
+      }
+    }
+  },
+  "breaking_changes": [
+    {
+      "id": "fetch-submodules-required",
+      "severity": "breaking",
+      "area": "fetch",
+      "summary": "Harbor components moved from inline git trees to gitlink submodules.",
+      "v1_behavior": "All 15 components under components/ are inline 040000 trees; bare git+https://.../harbor.git?ref=...&rev=... and github: tarball inputs materialize components/<name>/flake.nix without submodules=1.",
+      "v2_behavior": "16 of 17 components are 160000 commit gitlinks declared in .gitmodules (only macos-sdk stays inline). Consumers must use git+https://github.com/caniko/harbor.git?ref=...&rev=...&submodules=1; github: tarballs omit submodules and older Nix/Lix evaluators fail with missing components/<name>/flake.nix if submodules=1 is omitted.",
+      "mitigation": "Require &submodules=1 on every gitlink-era Harbor input URL and reject github:caniko/harbor* fetchers in Simit template rendering and flake audits."
+    },
+    {
+      "id": "python-all-systems-narrowed",
+      "severity": "breaking",
+      "area": "python",
+      "summary": "harbor.lib.python.allSystems narrowed from nixpkgs.lib.systems.flakeExposed to four maintained systems.",
+      "v1_behavior": "allSystems equals nixpkgs.lib.systems.flakeExposed, advertising all upstream nixpkgs platforms.",
+      "v2_behavior": "allSystems is pinned to [\"x86_64-linux\", \"aarch64-linux\", \"x86_64-darwin\", \"aarch64-darwin\"].",
+      "mitigation": "Consumers evaluating Python devShells or formatters outside the four supported systems must define their own system list rather than calling py.forAllSystems."
+    },
+    {
+      "id": "python-scoped-runtime-ld-library-path",
+      "severity": "breaking",
+      "area": "python",
+      "summary": "mkUvDevShell removed global LD_LIBRARY_PATH in favor of a scoped runtime wrapper.",
+      "v1_behavior": "mkUvDevShell exported LD_LIBRARY_PATH from baseLibs ++ extraLibs into the entire dev shell environment and ran bare uv sync.",
+      "v2_behavior": "mkUvDevShell wraps the venv interpreter through harbor-python-runtime (exposed at passthru.runtime and passthru.venvPython), invokes venv.py for sync, drops global LD_LIBRARY_PATH, and asserts that runtime and baseLibs/extraLibs are not both passed.",
+      "mitigation": "Consumers relying on shell-wide LD_LIBRARY_PATH for non-Python binaries must wrap those binaries with passthru.runtime or explicitly pass extraEnv.LD_LIBRARY_PATH; never pass both runtime and baseLibs/extraLibs."
+    },
+    {
+      "id": "python-template-nixpkgs-follows-inversion",
+      "severity": "breaking",
+      "area": "fetch",
+      "summary": "Python templates must follow Harbor's nixpkgs instead of overriding harbor.inputs.nixpkgs.",
+      "v1_behavior": "Simit's legacy Python template declared floating nixpkgs (nixos-unstable) and forced harbor.inputs.nixpkgs.follows = \"nixpkgs\", diverging from Harbor's qualified nixpkgs/nixpkgs-darwin/uv2nix pin.",
+      "v2_behavior": "V2 Python templates follow harbor/nixpkgs, harbor/nixpkgs-darwin, harbor/treefmt-nix, and harbor/git-hooks so uv2nix, pyproject-nix, and mkPkgs share Harbor's single qualified lock graph.",
+      "mitigation": "Switch consumer Python flakes to nixpkgs.follows = \"harbor/nixpkgs\" (plus nixpkgs-darwin, treefmt-nix, git-hooks follows) when migrating to v2-gitlink."
+    },
+    {
+      "id": "harbor-simit-input-source-only",
+      "severity": "breaking",
+      "area": "root-outputs",
+      "summary": "Harbor's own simit input changed from a flake input to a flake = false source input.",
+      "v1_behavior": "harbor.inputs.simit was evaluated as a flake (exposing harbor.inputs.simit.packages.<system>.default).",
+      "v2_behavior": "harbor.inputs.simit has flake = false and is built via nix/bootstrap.nix; harbor.outputs also replaced internal harborFormatting with harborRoot.",
+      "mitigation": "Consumers must not reach into harbor.inputs.simit.packages; consume simit directly or via Harbor's devShells.<system>.ci."
+    },
+    {
+      "id": "rust-nightly-channel-and-overlay-ownership",
+      "severity": "behavioral",
+      "area": "rust",
+      "summary": "harbor.lib.rust.mkToolchain moved nightly from 2026-09-15 to 2026-10-11 and owns its rust-overlay resolution.",
+      "v1_behavior": "mkToolchain asserted pkgs ? rust-bin on the consumer pkgs set and pinned nightly-2026-09-15 (without profile = \"minimal\" or explicit clippy component).",
+      "v2_behavior": "mkToolchain resolves toolchains through Harbor's own rust-overlay on pkgs.buildPackages (with a rustBin escape hatch), sets profile = \"minimal\" with explicit clippy, and moves nightly to nightly-2026-10-11.",
+      "mitigation": "Re-run treefmt --ci after bumping to v2-gitlink to absorb any nightly rustfmt diffs, and pass rustBin only when intentionally overriding Harbor's rust-overlay."
+    },
+    {
+      "id": "rust-devshell-runner-conflict-and-nextest",
+      "severity": "behavioral",
+      "area": "rust",
+      "summary": "mkDevShell/mkDevShells add runtime/nativeRunner assertions and include cargo-nextest in basePackages.",
+      "v1_behavior": "mkDevShell did not accept runtime or nativeRunner and did not assert against CARGO_TARGET_*_RUNNER collisions in extraEnv.",
+      "v2_behavior": "Passing both runtime and a conflicting CARGO_TARGET_*_RUNNER entry in extraEnv fails evaluation; pass existing runners through nativeRunner instead.",
+      "mitigation": "Move custom native runners into nativeRunner when using mkDevShell with runtime."
+    },
+    {
+      "id": "harbor-nixpkgs-pin-advance",
+      "severity": "behavioral",
+      "area": "root-outputs",
+      "summary": "Harbor's root nixpkgs moved from 73e728ddb6b7 to 8edc0c72e3a3 and rust-overlay from 35ca0490d13a to c1cfa7a2c809.",
+      "v1_behavior": "Consumers following harbor/nixpkgs resolved nixpkgs 73e728ddb6b7 and rust-overlay 35ca0490d13a.",
+      "v2_behavior": "Consumers following harbor/nixpkgs resolve nixpkgs 8edc0c72e3a3 (with Harbor's mingwOpenssl fix for missing fix-mingw-linking.patch) and rust-overlay c1cfa7a2c809.",
+      "mitigation": "Re-qualify consumer checks and binary cache hits after updating flake.lock."
+    }
+  ],
+  "consumer_prerequisites": [
+    {
+      "id": "prereq-nix-git-submodules",
+      "owner": "consumer",
+      "summary": "Every developer workstation and CI runner must use a Nix/Lix version supporting git+https://...?submodules=1 and have network/cache access to public GitHub submodule repositories.",
+      "verification": "Evaluate a flake locking git+https://github.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev=3f7aeb91a4494e195bac665cf3e76b4de8c322d7&submodules=1 and confirm flake.lock records \"submodules\": true."
+    },
+    {
+      "id": "prereq-harbor-template-contract",
+      "owner": "harbor",
+      "summary": "Harbor's own nix/template-contract.nix and component templates must advance from pre-submodule revision a623c2db712a823f75b29523940fc7432dea49aa to a qualified gitlink revision using &submodules=1.",
+      "verification": "Harbor's checks.<system>.template-contract passes with qualifiedUrl containing &submodules=1 and all component template flake.lock files recording \"submodules\": true."
+    },
+    {
+      "id": "prereq-clean-checkout-eval",
+      "owner": "simit",
+      "summary": "Simit's clean-checkout qualification suite must evaluate both Rust (native + cross) and Python templates rendered under v2-gitlink against the contracted Harbor revision before flipping active_default_profile.",
+      "verification": "Clean-checkout Rust and Python template tests evaluate packages.default, devShells.default, formatter, and checks.formatting without missing submodule errors."
+    },
+    {
+      "id": "prereq-attic-cache-warm",
+      "owner": "harbor",
+      "summary": "Harbor's v2-gitlink toolchain and nixpkgs 8edc0c72e3a3 closure must be populated in the advertised canix Attic substituter before fleet-wide template rollout.",
+      "verification": "canix cache substitution succeeds for harbor.lib.rust.mkToolchain (stable and nightly) and harbor.lib.python.mkPkgs without local toolchain rebuilds."
+    },
+    {
+      "id": "prereq-consumer-audit",
+      "owner": "consumer",
+      "summary": "Existing consumers using v1-inline flakes must audit Python LD_LIBRARY_PATH assumptions, system lists outside the 4 maintained Harbor platforms, and nightly-2026-10-11 rustfmt diffs before running the v2-gitlink upgrade.",
+      "verification": "Consumer runs treefmt --ci, nix flake check, and runtime tests after updating harbor.url to include &submodules=1 and regenerating flake.lock."
+    }
+  ],
+  "compatibility_policy": {
+    "versioning_rules": [
+      "Increment contract_version (major profile version) whenever Harbor changes flake fetch/submodule semantics, removes or renames a contracted component namespace, narrows supported systems, or makes a breaking change to Rust/Python/formatter/CI entry points.",
+      "Pin exact 40-character commit SHAs for harbor_rev in every profile; never point a contracted profile at a floating branch tip.",
+      "Advancing harbor_rev within an existing profile is permitted only when all contracted APIs, fetch requirements, and clean-checkout template evaluation checks remain backward compatible."
+    ],
+    "breaking_change_rules": [
+      "Every breaking Harbor change requires a new profile entry and an explicit breaking_changes record with v1/v2 behaviors and consumer mitigation.",
+      "Simit must never silently rewrite harbor_rev to a gitlink-era commit without also enforcing &submodules=1 and updating required input follows.",
+      "Harbor must keep legacy component aliases (harbor.legacy.*) functional for the entire deprecation window of any profile that references them.",
+      "Flipping active_default_profile in Simit requires all consumer_prerequisites owned by Harbor and Simit to be verified in clean-checkout CI."
+    ],
+    "deprecation_window": {
+      "minimum_simit_minor_releases": 2,
+      "minimum_calendar_days": 60,
+      "dual_profile_support_required": true,
+      "removal_prerequisites": [
+        "The replacement profile has been active_default_profile for at least 2 Simit minor releases and 60 calendar days.",
+        "All owned fleet repositories pinned to the deprecated profile have been audited and migrated or explicitly exempted.",
+        "Contract audit diagnostics continue to recognize deprecated inline URLs and emit actionable migration guidance."
+      ]
+    }
+  }
+}
