@@ -469,6 +469,11 @@ pub fn audit_harbor_input_url(url: &str) -> Result<HarborInputAudit> {
     };
     let parsed = Url::parse(stripped)
         .with_context(|| format!("invalid git+ URL for Harbor input `{trimmed}`"))?;
+    if !is_canonical_harbor_repo(&parsed) {
+        bail!(
+            "Harbor input `{trimmed}` does not target the canonical Harbor repository `https://github.com/caniko/harbor.git`"
+        );
+    }
     let mut rev = None;
     let mut git_ref = None;
     let mut submodules = None;
@@ -501,6 +506,20 @@ pub fn audit_harbor_input_url(url: &str) -> Result<HarborInputAudit> {
         submodules_enabled,
         detected_version,
     })
+}
+
+fn is_canonical_harbor_repo(parsed: &Url) -> bool {
+    if !matches!(parsed.scheme(), "https" | "ssh") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
+        return false;
+    }
+    let path = parsed.path().trim_end_matches('/');
+    path.eq_ignore_ascii_case("/caniko/harbor.git") || path.eq_ignore_ascii_case("/caniko/harbor")
 }
 
 /// Enforce that a Harbor input URL satisfies a specific [`HarborContractVersion`].

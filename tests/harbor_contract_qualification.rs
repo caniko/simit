@@ -377,6 +377,32 @@ fn harbor_input_audit_guards_submodules_and_forbidden_fetchers() {
         err.to_string().contains("github:"),
         "unexpected error: {err}"
     );
+
+    // Unrelated repositories or hosts reusing a contracted rev/query string must be rejected.
+    for wrong_repo in [
+        format!(
+            "git+https://github.com/caniko/not-harbor.git?ref=feat/harbor-monorepo-components&rev={HARBOR_GITLINK_REV}&submodules=1"
+        ),
+        format!(
+            "git+https://example.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev={HARBOR_GITLINK_REV}&submodules=1"
+        ),
+    ] {
+        let err = audit_harbor_input_url(&wrong_repo).unwrap_err();
+        assert!(
+            err.to_string().contains("canonical Harbor repository"),
+            "unexpected error for `{wrong_repo}`: {err}"
+        );
+        assert!(
+            validate_harbor_input_for_version(&wrong_repo, HarborContractVersion::V2Gitlink)
+                .is_err()
+        );
+    }
+
+    // SSH transport targeting the canonical repository remains accepted.
+    let ssh_v2 = format!(
+        "git+ssh://git@github.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev={HARBOR_GITLINK_REV}&submodules=1"
+    );
+    validate_harbor_input_for_version(&ssh_v2, HarborContractVersion::V2Gitlink).unwrap();
 }
 
 #[test]
