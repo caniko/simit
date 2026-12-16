@@ -11,13 +11,13 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::cargo;
+use crate::ci_audit::{self, AuditFinding, AuditProject, AuditReport};
 use crate::cli::{
     ProjectsAction, ProjectsAuditArgs, ProjectsClearStateArgs, ProjectsCommand,
     ProjectsDiscoverArgs, ProjectsForgetArgs, ProjectsListArgs, ProjectsPruneArgs,
     ProjectsRegenerateArgs, ProjectsScanArgs, ProjectsShowArgs, ProjectsSort,
 };
 use crate::commands::init_ci;
-use crate::ci_audit::{self, AuditFinding, AuditProject, AuditReport};
 use crate::registry::{
     self, DiscoverOptions, DiscoverReport, FeatureStatus, ProjectEntry, Registry,
 };
@@ -186,7 +186,6 @@ struct ProjectRecord<'a> {
     last_seen: DateTime<Utc>,
     features: &'a BTreeMap<String, FeatureStatus>,
 }
-
 
 fn list(args: &ProjectsListArgs) -> Result<()> {
     let registry = registry::load()?;
@@ -370,9 +369,7 @@ fn audit(args: ProjectsAuditArgs) -> Result<()> {
             match registry::audit_ci(path.as_std_path()) {
                 Ok(ci) => {
                     project.ci_status = ci.status;
-                    project.provider = ci
-                        .provider
-                        .map(|provider| provider.as_str().to_owned());
+                    project.provider = ci.provider.map(|provider| provider.as_str().to_owned());
                     project.platform = ci.platform;
                     project.forge = ci.forge;
                     project.changed_files = ci

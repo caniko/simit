@@ -236,7 +236,10 @@ fn identity_from_coordinate(
 fn cargo_repository_url(workspace_root: &Path) -> Option<String> {
     let raw = fs::read_to_string(workspace_root.join("Cargo.toml")).ok()?;
     let document = raw.parse::<toml_edit::DocumentMut>().ok()?;
-    for path in [&["package", "repository"][..], &["workspace", "package", "repository"][..]] {
+    for path in [
+        &["package", "repository"][..],
+        &["workspace", "package", "repository"][..],
+    ] {
         let mut cursor = document.as_item();
         let mut found = true;
         for segment in path {
@@ -316,7 +319,7 @@ pub fn parse_workflow_yaml(
     // Validate raw YAML syntax first so indentation/scanner errors report the
     // offending token's exact line/column instead of an enclosing mapping's
     // start line when a duplicate key also occurs earlier in the document.
-    serde_yaml::from_str::<serde::de::IgnoredAny>(content).map_err(&to_error)?;
+    serde_yaml::from_str::<serde::de::IgnoredAny>(content).map_err(to_error)?;
     serde_yaml::from_str::<serde_yaml::Value>(content).map_err(to_error)
 }
 
@@ -459,14 +462,15 @@ impl AuditFinding {
     /// Concise one-line human-readable rendering of this finding.
     pub fn display_summary(&self) -> String {
         match self {
-            Self::MissingGeneratedFile { path } => path.display().to_string(),
             Self::InvalidWorkflow {
                 path,
                 line,
                 column,
                 message,
             } => match (line, column) {
-                (Some(line), Some(column)) => format!("{}:{line}:{column}: {message}", path.display()),
+                (Some(line), Some(column)) => {
+                    format!("{}:{line}:{column}: {message}", path.display())
+                }
                 (Some(line), None) => format!("{}:{line}: {message}", path.display()),
                 _ => format!("{}: {message}", path.display()),
             },
@@ -474,9 +478,9 @@ impl AuditFinding {
                 Some(source) => format!("{}: {message}", source.display()),
                 None => message.clone(),
             },
-            Self::Drift { path } | Self::ExtraGeneratedFile { path } => {
-                path.display().to_string()
-            }
+            Self::MissingGeneratedFile { path }
+            | Self::Drift { path }
+            | Self::ExtraGeneratedFile { path } => path.display().to_string(),
             Self::ForgeMismatch { message, .. } => message.clone(),
         }
     }
@@ -546,7 +550,10 @@ mod tests {
             "git.tartanoglu.com".to_owned(),
             ForgeKind::Forgejo,
         )]));
-        assert_eq!(policy.resolve_host("git.tartanoglu.com"), ForgeKind::Forgejo);
+        assert_eq!(
+            policy.resolve_host("git.tartanoglu.com"),
+            ForgeKind::Forgejo
+        );
         assert_eq!(policy.resolve_host("codefloe.com"), ForgeKind::Forgejo);
         assert_eq!(policy.resolve_host("github.com"), ForgeKind::Github);
     }
@@ -571,7 +578,7 @@ permissions:
         assert_eq!(err.path, PathBuf::from(".github/workflows/ci.yaml"));
         assert!(err.line.is_some(), "expected line number: {err:?}");
         assert!(err.column.is_some(), "expected column number: {err:?}");
-        assert!(!err.message.is_empty());
+        assert_ne!(err.message, "");
         assert_eq!(err.line, Some(10));
         assert_eq!(err.column, Some(10));
     }
@@ -579,7 +586,10 @@ permissions:
     #[test]
     fn validate_workflow_yaml_skips_jsonnet() {
         assert_eq!(
-            validate_workflow_yaml(Path::new(".crow/build.jsonnet"), "local x = [1, 2]; { a: x }"),
+            validate_workflow_yaml(
+                Path::new(".crow/build.jsonnet"),
+                "local x = [1, 2]; { a: x }"
+            ),
             None
         );
     }

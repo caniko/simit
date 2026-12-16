@@ -721,8 +721,7 @@ impl Facts {
                             "column": err.column,
                             "message": err.message,
                         }));
-                        workflow_blockers
-                            .push(blocker("invalid-workflow", err.display_summary()));
+                        workflow_blockers.push(blocker("invalid-workflow", err.display_summary()));
                         Shape::empty()
                     }
                 }
@@ -2023,9 +2022,12 @@ mod tests {
             BTreeSet::from(["platform=linux/amd64".to_owned()])
         );
         assert_eq!(crow.steps, ["test"]);
-        let everywhere =
-            workflow_shape(Path::new(".crow/build.yaml"), "steps:\n  - name: build\n", true)
-                .unwrap();
+        let everywhere = workflow_shape(
+            Path::new(".crow/build.yaml"),
+            "steps:\n  - name: build\n",
+            true,
+        )
+        .unwrap();
         assert_eq!(everywhere.triggers["branches"], json!([]));
         assert_eq!(everywhere.steps, ["build"]);
 
@@ -2064,7 +2066,7 @@ mod tests {
         assert_eq!(err.path, PathBuf::from(".github/workflows/ci.yaml"));
         assert!(err.line.is_some());
         assert!(err.column.is_some());
-        assert!(!err.message.is_empty());
+        assert_ne!(err.message, "");
     }
 
     #[test]

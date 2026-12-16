@@ -87,9 +87,11 @@ runtime = "nix"
         vec![PathBuf::from(".github/workflows/ci.yaml")]
     );
     assert!(
-        audit.findings.contains(&AuditFinding::MissingGeneratedFile {
-            path: PathBuf::from(".github/workflows/ci.yaml"),
-        }),
+        audit
+            .findings
+            .contains(&AuditFinding::MissingGeneratedFile {
+                path: PathBuf::from(".github/workflows/ci.yaml"),
+            }),
         "expected MissingGeneratedFile finding, got {:?}",
         audit.findings
     );
@@ -111,9 +113,11 @@ runtime = "nix"
         Some("simit init ci --platform github --runtime nix")
     );
     assert!(
-        project.findings.contains(&AuditFinding::MissingGeneratedFile {
-            path: PathBuf::from(".github/workflows/ci.yaml"),
-        }),
+        project
+            .findings
+            .contains(&AuditFinding::MissingGeneratedFile {
+                path: PathBuf::from(".github/workflows/ci.yaml"),
+            }),
         "expected MissingGeneratedFile in JSON report: {:?}",
         project.findings
     );
@@ -149,8 +153,8 @@ fn non_ci_simit_toml_with_zero_workflows_remains_absent() {
 
     let audit = audit_ci(root).unwrap();
     assert_eq!(audit.status, FeatureStatus::Absent);
-    assert!(audit.missing_files.is_empty());
-    assert!(audit.findings.is_empty());
+    assert_eq!(audit.missing_files, Vec::<PathBuf>::new());
+    assert_eq!(audit.findings, Vec::new());
 }
 
 #[test]
@@ -249,7 +253,9 @@ permissions:
         .as_array()
         .unwrap()
         .iter()
-        .find(|node| node["id"] == "workflow:github.com/example/broken-yaml#.github/workflows/ci.yaml")
+        .find(|node| {
+            node["id"] == "workflow:github.com/example/broken-yaml#.github/workflows/ci.yaml"
+        })
         .expect("expected workflow node");
     assert!(
         workflow_node["blockers"]
@@ -313,7 +319,10 @@ fn codefloe_repo_with_github_workflows_resolves_as_forgejo_and_flags_mismatch() 
         Some(ForgeKind::Forgejo)
     );
     assert_eq!(
-        project.forge.as_ref().map(|identity| identity.host.as_str()),
+        project
+            .forge
+            .as_ref()
+            .map(|identity| identity.host.as_str()),
         Some("codefloe.com")
     );
 
@@ -351,11 +360,7 @@ fn unsupported_config_surfaces_structured_finding_alongside_forge_and_yaml_error
         "[package]\nname = \"broken-cfg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
     write_file(root, "src/lib.rs", "");
-    write_file(
-        root,
-        "simit.toml",
-        "[ci]\nunknown_future_option = true\n",
-    );
+    write_file(root, "simit.toml", "[ci]\nunknown_future_option = true\n");
     write_file(
         root,
         ".github/workflows/ci.yaml",
