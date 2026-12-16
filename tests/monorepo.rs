@@ -3321,19 +3321,19 @@ fn monorepo_release_workflows_match_reusable_qualification_snapshots() {
     let snapshots = [
         (
             "release-qualification.yaml",
-            include_str!("fixtures/monorepo-release/release-qualification.yaml"),
+            include_str!("fixtures/monorepo-release/release-qualification.yaml.snap"),
         ),
         (
             "publish-crate-engine.yaml",
-            include_str!("fixtures/monorepo-release/publish-crate-engine.yaml"),
+            include_str!("fixtures/monorepo-release/publish-crate-engine.yaml.snap"),
         ),
         (
             "publish-crate-worker.yaml",
-            include_str!("fixtures/monorepo-release/publish-crate-worker.yaml"),
+            include_str!("fixtures/monorepo-release/publish-crate-worker.yaml.snap"),
         ),
         (
             "trusted-publish-crate-worker.yaml",
-            include_str!("fixtures/monorepo-release/trusted-publish-crate-worker.yaml"),
+            include_str!("fixtures/monorepo-release/trusted-publish-crate-worker.yaml.snap"),
         ),
     ];
     for (name, expected) in snapshots {
@@ -3386,5 +3386,45 @@ fn monorepo_without_publishers_omits_reusable_release_qualification_workflow() {
         !root
             .join(".github/workflows/release-qualification.yaml")
             .exists()
+    );
+}
+
+#[test]
+fn disabling_monorepo_publishers_retires_release_qualification_workflow() {
+    let temp = fixture();
+    let root = temp.path();
+    enroll_release_checks(root);
+    let config = fs::read_to_string(root.join("simit.toml")).unwrap();
+    write(
+        root,
+        "simit.toml",
+        &config.replace(
+            "runtime = \"nix\"",
+            "runtime = \"nix\"\npublish_crates = true",
+        ),
+    );
+    let output = common::simit()
+        .current_dir(root)
+        .args(["init", "ci"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        root.join(".github/workflows/release-qualification.yaml")
+            .exists()
+    );
+
+    write(root, "simit.toml", &config);
+    let output = common::simit()
+        .current_dir(root)
+        .args(["init", "ci"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !root
+            .join(".github/workflows/release-qualification.yaml")
+            .exists(),
+        "disabling all publishers should retire release-qualification.yaml"
     );
 }
