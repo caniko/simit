@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
@@ -579,8 +579,9 @@ pub fn migrate_msrv_toolchain(content: &str) -> Result<String> {
 }
 
 pub fn has_required_wiring(content: &str) -> bool {
-    has_required_wiring_with_audit_tools(
+    has_required_wiring_with_dev_flake(
         content,
+        None,
         AuditTools {
             audit: true,
             deny: false,
@@ -589,22 +590,57 @@ pub fn has_required_wiring(content: &str) -> bool {
     )
 }
 
+pub fn has_required_wiring_in_root(
+    workspace_root: &Path,
+    content: &str,
+    audit_tools: AuditTools,
+) -> bool {
+    let dev_flake = std::fs::read_to_string(workspace_root.join("dev/flake.nix")).ok();
+    has_required_wiring_with_dev_flake(content, dev_flake.as_deref(), audit_tools)
+}
+
 pub fn has_required_wiring_with_audit_tools(content: &str, audit_tools: AuditTools) -> bool {
-    let has_treefmt_input = content.contains("treefmt-nix.url")
-        || content.contains("treefmt-nix = {")
-        || content.contains("treefmt-nix.follows");
-    let has_git_hooks_input = content.contains("git-hooks.url")
-        || content.contains("git-hooks = {")
-        || content.contains("git-hooks.follows");
+    has_required_wiring_with_dev_flake(content, None, audit_tools)
+}
+
+fn has_input_decl(content: &str, name: &str) -> bool {
+    content.contains(&format!("{name}.url"))
+        || content.contains(&format!("{name} = {{"))
+        || content.contains(&format!("{name}.follows"))
+}
+
+fn has_dev_partition(content: &str) -> bool {
+    content.contains("partitions.dev") && content.contains("extraInputsFlake = ./dev;")
+}
+
+pub fn has_required_wiring_with_dev_flake(
+    content: &str,
+    dev_flake: Option<&str>,
+    audit_tools: AuditTools,
+) -> bool {
+    let dev_partition = has_dev_partition(content);
+    let has_treefmt_input = (has_input_decl(content, "treefmt-nix")
+        && content.contains(TREEFMT_OUTPUT))
+        || (dev_partition && dev_flake.is_some_and(|dev| has_input_decl(dev, "treefmt-nix")));
+    let has_git_hooks_input = (has_input_decl(content, "git-hooks")
+        && content.contains(GIT_HOOKS_OUTPUT))
+        || (dev_partition && dev_flake.is_some_and(|dev| has_input_decl(dev, "git-hooks")));
+    // Prefix match: new generations pass rustfmtPackage explicitly,
+    // older ones call the module bare. Both shapes are wired.
+    let has_treefmt_eval = content
+        .contains("treefmtEval = treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix")
+        || (dev_partition
+            && content.contains(
+                "treefmtEval = inputs.treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix",
+            ));
+    let has_pre_commit_check = content.contains("pre-commit-check = git-hooks.lib.${system}.run")
+        || (dev_partition
+            && content.contains("pre-commit-check = inputs.git-hooks.lib.${system}.run"));
     has_treefmt_input
         && has_git_hooks_input
+        && has_treefmt_eval
+        && has_pre_commit_check
         && [
-            TREEFMT_OUTPUT,
-            GIT_HOOKS_OUTPUT,
-            // Prefix match: new generations pass rustfmtPackage explicitly,
-            // older ones call the module bare. Both shapes are wired.
-            "treefmtEval = treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix",
-            "pre-commit-check = git-hooks.lib.${system}.run",
             "hooks = import ./nix/pre-commit.nix",
             "formatter = treefmtEval.config.build.wrapper;",
             "formatting = treefmtEval.config.build.check self;",
@@ -626,16 +662,24 @@ pub fn custom_wiring_mismatches(
     config: &FlakeConfig,
     require_docs_shell: bool,
 ) -> Vec<String> {
+    custom_wiring_mismatches_with_dev_flake(content, None, config, require_docs_shell)
+}
+
+pub fn custom_wiring_mismatches_with_dev_flake(
+    content: &str,
+    dev_flake: Option<&str>,
+    config: &FlakeConfig,
+    require_docs_shell: bool,
+) -> Vec<String> {
+    let dev_partition = has_dev_partition(content);
     let mut missing = Vec::new();
-    if !(content.contains("treefmt-nix.url")
-        || content.contains("treefmt-nix = {")
-        || content.contains("treefmt-nix.follows"))
+    if !(has_input_decl(content, "treefmt-nix")
+        || (dev_partition && dev_flake.is_some_and(|dev| has_input_decl(dev, "treefmt-nix"))))
     {
         missing.push("flake.nix custom mode: missing treefmt-nix input".to_owned());
     }
-    if !(content.contains("git-hooks.url")
-        || content.contains("git-hooks = {")
-        || content.contains("git-hooks.follows"))
+    if !(has_input_decl(content, "git-hooks")
+        || (dev_partition && dev_flake.is_some_and(|dev| has_input_decl(dev, "git-hooks"))))
     {
         missing.push("flake.nix custom mode: missing git-hooks input".to_owned());
     }
@@ -892,8 +936,11 @@ fn has_treefmt_eval_import(content: &str) -> bool {
         let Some(Expr::Select(function)) = pkgs_call.lambda().and_then(unparen) else {
             return false;
         };
-        if function.to_string().split_whitespace().collect::<String>() != "treefmt-nix.lib.evalModule"
-            || !matches!(pkgs_call.argument().and_then(unparen), Some(Expr::Ident(id)) if id.to_string() == "pkgs")
+        let fn_name: String = function.to_string().split_whitespace().collect();
+        if !matches!(
+            fn_name.as_str(),
+            "treefmt-nix.lib.evalModule" | "inputs.treefmt-nix.lib.evalModule"
+        ) || !matches!(pkgs_call.argument().and_then(unparen), Some(Expr::Ident(id)) if id.to_string() == "pkgs")
         {
             return false;
         }
@@ -3111,5 +3158,90 @@ mod tests {
             AuditTools::default(),
             &components,
         ));
+    }
+
+    #[test]
+    fn dev_partition_wiring_recognizes_dev_flake_inputs() {
+        let flake = r#"{
+  inputs = {
+    harbor-rs.url = "github:caniko/harbor-rs/a65fc1b30ae9cd9bce0eab45d9fcb1f0c4cc2d2a";
+    flake-parts.follows = "harbor-rs/flake-parts";
+  };
+  outputs = inputs @ { self, nixpkgs, flake-parts, ... }:
+    flake-parts.lib.mkFlake {inherit inputs;} {
+      imports = [flake-parts.flakeModules.partitions];
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module = {inputs, ...}: {
+          perSystem = {system, ...}: let
+            treefmtEval = inputs.treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix {rustfmtPackage = toolchain.rustToolchain;});
+            pre-commit-check = inputs.git-hooks.lib.${system}.run {
+              src = ./.;
+              hooks = import ./nix/pre-commit.nix {
+                inherit pkgs;
+                treefmtWrapper = treefmtEval.config.build.wrapper;
+                inherit (toolchain) rustToolchain;
+              };
+            };
+          in {
+            formatter = treefmtEval.config.build.wrapper;
+            checks.formatting = treefmtEval.config.build.check self;
+            devShells.default = pkgs.mkShell {
+              packages = [
+                treefmtEval.config.build.wrapper
+                pkgs.cargo-audit
+                pkgs.cargo-deny
+                pkgs.pre-commit
+              ] ++ pre-commit-check.enabledPackages;
+              inherit (pre-commit-check) shellHook;
+            };
+          };
+        };
+      };
+    };
+}"#;
+        let dev_flake = r#"{
+  inputs = {
+    treefmt-nix.url = "github:numtide/treefmt-nix";
+    git-hooks.url = "github:cachix/git-hooks.nix";
+  };
+  outputs = _: {};
+}"#;
+        let audit_tools = AuditTools {
+            audit: true,
+            deny: true,
+            pyo3: false,
+        };
+        assert!(has_required_wiring_with_dev_flake(
+            flake,
+            Some(dev_flake),
+            audit_tools,
+        ));
+        assert!(!has_required_wiring_with_dev_flake(
+            flake,
+            None,
+            audit_tools,
+        ));
+        assert!(!has_required_wiring_with_dev_flake(
+            flake,
+            Some("{ inputs.treefmt-nix.url = \"github:numtide/treefmt-nix\"; outputs = _: {}; }"),
+            audit_tools,
+        ));
+        assert!(has_treefmt_eval_import(flake));
+        let custom = FlakeConfig {
+            backend: FlakeBackend::Generic,
+            ..FlakeConfig::default()
+        };
+        assert_eq!(
+            custom_wiring_mismatches_with_dev_flake(flake, Some(dev_flake), &custom, false),
+            Vec::<String>::new(),
+        );
+        assert_eq!(
+            custom_wiring_mismatches_with_dev_flake(flake, None, &custom, false),
+            vec![
+                "flake.nix custom mode: missing treefmt-nix input",
+                "flake.nix custom mode: missing git-hooks input",
+            ],
+        );
     }
 }
