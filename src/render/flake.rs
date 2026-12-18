@@ -3232,10 +3232,16 @@ mod tests {
             backend: FlakeBackend::Generic,
             ..FlakeConfig::default()
         };
-        assert!(
-            custom_wiring_mismatches_with_dev_flake(flake, Some(dev_flake), &custom, false)
-                .is_empty()
+        assert_eq!(
+            custom_wiring_mismatches_with_dev_flake(flake, Some(dev_flake), &custom, false),
+            Vec::<String>::new(),
         );
-        assert!(!custom_wiring_mismatches_with_dev_flake(flake, None, &custom, false).is_empty());
+        assert_eq!(
+            custom_wiring_mismatches_with_dev_flake(flake, None, &custom, false),
+            vec![
+                "flake.nix custom mode: missing treefmt-nix input",
+                "flake.nix custom mode: missing git-hooks input",
+            ],
+        );
     }
 }
