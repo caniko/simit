@@ -2,57 +2,44 @@
   description = "Semver-aware git commit helper for Rust projects";
 
   inputs = {
-    # harbor ships its components as submodules, so the input must fetch them.
-    harbor.url = "git+https://github.com/caniko/harbor.git?ref=feat/harbor-monorepo-components&rev=9c7e7efb0196d644322d388e0fcce7ec4dea2077&submodules=1";
+    harbor-rs.url = "github:caniko/harbor-rs/a65fc1b30ae9cd9bce0eab45d9fcb1f0c4cc2d2a";
 
-    nixpkgs.follows = "harbor/nixpkgs";
-    rust-overlay.follows = "harbor/rust-overlay";
-    crane.follows = "harbor/crane";
-    flake-utils.url = "github:numtide/flake-utils";
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    git-hooks = {
-      url = "github:cachix/git-hooks.nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    # Consume the exact locally and hosted-qualified static-site/library repair.
+    nixpkgs.follows = "harbor-rs/nixpkgs";
+    rust-overlay.follows = "harbor-rs/rust-overlay";
+    crane.follows = "harbor-rs/crane";
+    flake-parts.follows = "harbor-rs/flake-parts";
+
+    # Static project-site source only (plinth-project is built via crane below).
     plinth = {
-      url = "git+https://github.com/caniko/plinth.git?ref=migrate/harbor-combined-20261012-features&rev=534dfa6dd6217db97b7ccd313501120a3c34d912";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    advisory-db = {
-      url = "github:rustsec/advisory-db";
+      url = "github:caniko/plinth/7ee19cff0f32637071b8b0e5badb8099ee8511fc";
       flake = false;
     };
   };
 
-  outputs = {
+  outputs = inputs @ {
     self,
-    advisory-db,
     nixpkgs,
-    harbor,
+    harbor-rs,
     plinth,
-    flake-utils,
+    flake-parts,
     rust-overlay,
-    treefmt-nix,
-    git-hooks,
     ...
-  }:
-  # The pinned nixpkgs has retired Intel macOS.
-    flake-utils.lib.eachSystem (builtins.filter (system: system != "x86_64-darwin") flake-utils.lib.defaultSystems) (system: let
+  }: let
+    # The pinned nixpkgs has retired Intel macOS.
+    supportedSystems = ["x86_64-linux" "aarch64-linux" "aarch64-darwin"];
+
+    mkCommon = system: let
       pkgs = import nixpkgs {
         inherit system;
         overlays = [(import rust-overlay)];
       };
 
-      toolchain = harbor.lib.rust.mkToolchain {
+      toolchain = harbor-rs.lib.mkToolchain {
         inherit pkgs;
         toolchainProfile = "nightly";
       };
       inherit (toolchain) craneLib;
-      cross = harbor.lib.rust.mkCross {inherit pkgs system;};
+      cross = harbor-rs.lib.mkCross {inherit pkgs system;};
       actionlint = pkgs.callPackage ./nix/actionlint.nix {};
       simitVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
       # `nix run github:caniko/simit` is the public CLI
@@ -60,12 +47,11 @@
       # sccache transport. Keep cached derivations for Simit's own checks,
       # but make the default runnable package self-contained.
       publicCraneLib =
-        (harbor.lib.rust.mkToolchain {
+        (harbor-rs.lib.mkToolchain {
           inherit pkgs;
           toolchainProfile = "nightly";
           cache.enable = false;
         }).craneLib;
-
       # Hosted CI needs the site generator without Plinth's fleet-only cache
       # transport or the full web workspace's native dependencies.
       plinthProjectArgs = {
@@ -181,7 +167,7 @@
       staticPackages =
         if system == "x86_64-linux"
         then
-          harbor.lib.rust.mkCrossPackages {
+          harbor-rs.lib.mkCrossPackages {
             inherit pkgs cross;
             craneLib = publicCraneLib;
             pname = "simit";
@@ -198,7 +184,7 @@
       binaryRelease =
         if system == "x86_64-linux"
         then
-          harbor.lib.rust.mkBinaryRelease {
+          harbor-rs.lib.mkBinaryRelease {
             inherit pkgs;
             pname = "simit";
             version = simitVersion;
@@ -213,60 +199,6 @@
             };
           }
         else null;
-
-      treefmtEval = treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix {rustfmtPackage = toolchain.rustToolchain;});
-      pre-commit-check = git-hooks.lib.${system}.run {
-        src = ./.;
-        hooks = import ./nix/pre-commit.nix {
-          inherit pkgs;
-          treefmtWrapper = treefmtEval.config.build.wrapper;
-          rustToolchain = toolchain.rustToolchain;
-        };
-      };
-
-      depsCheck = publicCargoArtifacts;
-
-      clippyCheck = publicCraneLib.cargoClippy (commonArgs
-        // {
-          cargoArtifacts = publicCargoArtifacts;
-          cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-        });
-
-      nextestCheck = publicCraneLib.cargoNextest (commonArgs
-        // {
-          cargoArtifacts = publicCargoArtifacts;
-          nativeCheckInputs = [pkgs.git pkgs.gnupg pkgs.nodejs pkgs.jq pkgs.python3 actionlint] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.bubblewrap pkgs.nix pkgs.sqlite];
-          cargoNextestExtraArgs = "-E 'not test(commands::projects_update::engine::tests::namespace_)'";
-        });
-
-      docCheck = publicCraneLib.cargoDoc (commonArgs
-        // {
-          cargoArtifacts = publicCargoArtifacts;
-          cargoDocExtraArgs = "--no-deps";
-        });
-
-      auditCheck = publicCraneLib.cargoAudit {
-        inherit advisory-db src;
-      };
-
-      denyCheck = publicCraneLib.cargoDeny {
-        inherit src;
-      };
-
-      custodySourceCheck = pkgs.runCommand "check-simit-custody-filtered-source" {} ''
-        mkdir -p "$out"
-        for relative in \
-          src/render/ci/custody.py \
-          src/render/ci/custody_sealed.py \
-          tests/fixtures/ci-custody-contract.py \
-          tests/fixtures/ci-sealed-custody-contract.py; do
-          test -s "${src}/$relative"
-          cmp "${src}/$relative" "${./.}/$relative"
-          checksum=$(sha256sum "${src}/$relative")
-          printf '%s  %s\n' "''${checksum%% *}" "$relative" >> "$out/source.sha256"
-        done
-        cat "$out/source.sha256"
-      '';
 
       docs = pkgs.stdenv.mkDerivation {
         pname = "simit-docs";
@@ -289,153 +221,257 @@
         docsPackage = docs;
       };
     in {
-      packages =
-        {
-          default = publicPackage;
-          docs = docs;
-          website = website;
-          site = website;
-        }
-        // (
-          if binaryRelease != null
-          then {
-            simit-x86_64-linux-musl = staticPackages.simit-x86_64-linux-musl;
-            release-bundle = binaryRelease.releaseBundle;
+      inherit
+        pkgs
+        toolchain
+        craneLib
+        cross
+        actionlint
+        simitVersion
+        publicCraneLib
+        plinthProject
+        projectSite
+        src
+        commonArgs
+        package
+        publicCargoArtifacts
+        publicPackage
+        actionlintCheck
+        staticPackages
+        binaryRelease
+        docs
+        website
+        ;
+    };
+  in
+    flake-parts.lib.mkFlake {inherit inputs;} {
+      imports = [flake-parts.flakeModules.partitions];
+      systems = supportedSystems;
+
+      flake = {
+        lib = {
+          mkReviewTools = args: import ./nix/review-tools.nix ({source = self;} // args);
+          simitModule = import ./nix/simit-module.nix {inherit (nixpkgs) lib;};
+          mkSimitConfig = import ./nix/simit-config.nix {inherit (nixpkgs) lib;};
+          mkUpdateConfig = import ./nix/update-config.nix {inherit (nixpkgs) lib;};
+        };
+        nixosModules.updater = {
+          lib,
+          pkgs,
+          ...
+        }: {
+          imports = [./nix/updater.nix];
+          services.simit-updater.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        };
+      };
+
+      perSystem = {system, ...}: let
+        c = mkCommon system;
+      in {
+        packages =
+          {
+            default = c.publicPackage;
+            inherit (c) docs;
+            inherit (c) website;
+            site = c.website;
           }
-          else {}
-        );
+          // (
+            if c.binaryRelease != null
+            then {
+              simit-x86_64-linux-musl = c.staticPackages.simit-x86_64-linux-musl;
+              release-bundle = c.binaryRelease.releaseBundle;
+            }
+            else {}
+          );
 
-      apps.deploy-pages = projectSite.mkDeployPagesApp {
-        domain = "simit.tartanoglu.com";
-      };
-      # Simit prebuild publication on trunk (secret ATTIC_TOKEN), so consumer
-      # dev shells substitute the CLI instead of compiling it.
-      apps.push-flake-inputs = harbor.lib.rust.mkAtticPush {
-        inherit pkgs;
-        flake = ".";
-        paths = [publicPackage];
-        adapter = harbor.lib.rust.mkAdapter {
-          attic = {
-            endpoint = "https://attic.candee.baby";
-            cache = "canix";
-            tokenEnvVar = "ATTIC_TOKEN";
+        apps = {
+          deploy-pages = c.projectSite.mkDeployPagesApp {
+            domain = "simit.tartanoglu.com";
           };
-        };
-      };
-
-      formatter = treefmtEval.config.build.wrapper;
-
-      checks =
-        {
-          default = publicPackage;
-          formatting = treefmtEval.config.build.check self;
-
-          # Exposes the crane deps closure so atlas's post-build hook and CI
-          # Attic push can cache the project dependency graph independently.
-          simit-deps = depsCheck;
-          simit-clippy = clippyCheck;
-          simit-nextest = nextestCheck;
-          simit-doc = docCheck;
-          simit-audit = auditCheck;
-          simit-deny = denyCheck;
-          simit-custody-source = custodySourceCheck;
-          simit-updater-config = let
-            checked = import ./tests/updater.nix {inherit nixpkgs;};
-          in
-            assert checked.serviceVerified;
-              pkgs.writeText "simit-updater-config.json" (builtins.toJSON checked.rendered);
-
-          clippy = clippyCheck;
-          nextest = nextestCheck;
-          doc = docCheck;
-          audit = auditCheck;
-          deny = denyCheck;
-          actionlint = actionlintCheck;
-          default-package-is-publicly-buildable = assert !(publicPackage.passthru.rsHarborBuildCacheWrapped or false);
-            pkgs.runCommand "check-simit-default-package-cache-policy" {} "touch $out";
-        }
-        // pkgs.lib.optionalAttrs (binaryRelease != null) {
-          # `cargo binstall simit` fetches the published release archive instead
-          # of compiling. The check renders the expected TOML from the bundle.
-          binstall-metadata = harbor.lib.rust.mkBinstallCheck {
-            inherit pkgs;
-            bundle = binaryRelease.releaseBundle;
-            cargoToml = ./Cargo.toml;
-          };
-        };
-
-      devShells = {
-        test = publicCraneLib.devShell {
-          packages = with pkgs; [git gnupg nodejs jq python3 actionlint perl] ++ lib.optionals stdenv.hostPlatform.isLinux [bubblewrap nix sqlite];
-        };
-        msrv = let
-          msrvToolchain = harbor.lib.rust.mkToolchain {
-            inherit pkgs;
-            toolchainFile = ./rust-toolchain-msrv.toml;
-            withRustAnalyzer = false;
-            crossTargets = [];
-            cache.enable = false;
-          };
-        in
-          (harbor.lib.rust.mkDevShells {
-            inherit pkgs;
-            inherit (msrvToolchain) craneLib;
-            cross = harbor.lib.rust.mkCross {
-              inherit pkgs system;
-              enableOsxcross = false;
+          # Simit prebuild publication on trunk (secret ATTIC_TOKEN), so consumer
+          # dev shells substitute the CLI instead of compiling it.
+          push-flake-inputs = harbor-rs.lib.mkAtticPush {
+            inherit (c) pkgs;
+            flake = ".";
+            paths = [c.publicPackage];
+            adapter = harbor-rs.lib.mkAdapter {
+              attic = {
+                endpoint = "https://attic.candee.baby";
+                cache = "canix";
+                tokenEnvVar = "ATTIC_TOKEN";
+              };
             };
-            opencodeLsp.enable = false;
-            extraEnv = {
-              RUSTFLAGS = "";
-              CARGO_ENCODED_RUSTFLAGS = "";
+          };
+        };
+      };
+
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module = {inputs, ...}: {
+          perSystem = {system, ...}: let
+            c = mkCommon system;
+            inherit (c) pkgs toolchain publicCraneLib commonArgs publicCargoArtifacts publicPackage src actionlint actionlintCheck binaryRelease;
+            treefmtEval = inputs.treefmt-nix.lib.evalModule pkgs (import ./nix/treefmt.nix {rustfmtPackage = toolchain.rustToolchain;});
+            pre-commit-check = inputs.git-hooks.lib.${system}.run {
+              src = ./.;
+              hooks = import ./nix/pre-commit.nix {
+                inherit pkgs;
+                treefmtWrapper = treefmtEval.config.build.wrapper;
+                inherit (toolchain) rustToolchain;
+              };
             };
-          }).default;
 
-        default = publicCraneLib.devShell {
-          checks = self.checks.${system};
-          packages = with pkgs;
-            [
-              treefmtEval.config.build.wrapper
-              alejandra
-              cargo-audit
-              cargo-deny
-              cargo-nextest
-              actionlint
-              git
-              jq
-              mdbook
-              prettier
-              pre-commit
-              rust-analyzer
-              taplo
-            ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.bubblewrap pkgs.nix pkgs.sqlite]
-            ++ pre-commit-check.enabledPackages;
-          shellHook = pre-commit-check.shellHook;
-        };
+            depsCheck = publicCargoArtifacts;
 
-        docs = publicCraneLib.devShell {
-          # Rustdoc needs the Rust dependency inputs, not the site generator or
-          # repository hooks. Site builds retain their own Plinth dependency.
-          inputsFrom = [publicCargoArtifacts];
-          packages = [pkgs.mdbook];
+            clippyCheck = publicCraneLib.cargoClippy (commonArgs
+              // {
+                cargoArtifacts = publicCargoArtifacts;
+                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+              });
+
+            nextestCheck = publicCraneLib.cargoNextest (commonArgs
+              // {
+                cargoArtifacts = publicCargoArtifacts;
+                nativeCheckInputs = [pkgs.git pkgs.gnupg pkgs.nodejs pkgs.jq pkgs.python3 actionlint] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.bubblewrap pkgs.nix pkgs.sqlite];
+                cargoNextestExtraArgs = "-E 'not test(commands::projects_update::engine::tests::namespace_)'";
+              });
+
+            docCheck = publicCraneLib.cargoDoc (commonArgs
+              // {
+                cargoArtifacts = publicCargoArtifacts;
+                cargoDocExtraArgs = "--no-deps";
+              });
+
+            auditCheck = publicCraneLib.cargoAudit {
+              inherit src;
+              inherit (inputs) advisory-db;
+            };
+
+            denyCheck = publicCraneLib.cargoDeny {
+              inherit src;
+            };
+
+            custodySourceCheck = pkgs.runCommand "check-simit-custody-filtered-source" {} ''
+              mkdir -p "$out"
+              for relative in \
+                src/render/ci/custody.py \
+                src/render/ci/custody_sealed.py \
+                tests/fixtures/ci-custody-contract.py \
+                tests/fixtures/ci-sealed-custody-contract.py; do
+                test -s "${src}/$relative"
+                cmp "${src}/$relative" "${./.}/$relative"
+                checksum=$(sha256sum "${src}/$relative")
+                printf '%s  %s\n' "''${checksum%% *}" "$relative" >> "$out/source.sha256"
+              done
+              cat "$out/source.sha256"
+            '';
+          in {
+            formatter = treefmtEval.config.build.wrapper;
+
+            checks =
+              {
+                default = publicPackage;
+                formatting = treefmtEval.config.build.check self;
+
+                # Exposes the crane deps closure so atlas's post-build hook and CI
+                # Attic push can cache the project dependency graph independently.
+                simit-deps = depsCheck;
+                simit-clippy = clippyCheck;
+                simit-nextest = nextestCheck;
+                simit-doc = docCheck;
+                simit-audit = auditCheck;
+                simit-deny = denyCheck;
+                simit-custody-source = custodySourceCheck;
+                simit-updater-config = let
+                  checked = import ./tests/updater.nix {inherit nixpkgs;};
+                in
+                  assert checked.serviceVerified;
+                    pkgs.writeText "simit-updater-config.json" (builtins.toJSON checked.rendered);
+
+                clippy = clippyCheck;
+                nextest = nextestCheck;
+                doc = docCheck;
+                audit = auditCheck;
+                deny = denyCheck;
+                actionlint = actionlintCheck;
+                default-package-is-publicly-buildable = assert !(publicPackage.passthru.rsHarborBuildCacheWrapped or false);
+                  pkgs.runCommand "check-simit-default-package-cache-policy" {} "touch $out";
+              }
+              // pkgs.lib.optionalAttrs (binaryRelease != null) {
+                # `cargo binstall simit` fetches the published release archive instead
+                # of compiling. The check renders the expected TOML from the bundle.
+                binstall-metadata = harbor-rs.lib.mkBinstallCheck {
+                  inherit pkgs;
+                  bundle = binaryRelease.releaseBundle;
+                  cargoToml = ./Cargo.toml;
+                };
+              };
+
+            devShells = {
+              test = publicCraneLib.devShell {
+                packages = with pkgs; [git gnupg nodejs jq python3 actionlint perl] ++ lib.optionals stdenv.hostPlatform.isLinux [bubblewrap nix sqlite];
+              };
+              msrv = let
+                msrvToolchain = harbor-rs.lib.mkToolchain {
+                  inherit pkgs;
+                  toolchainFile = ./rust-toolchain-msrv.toml;
+                  withRustAnalyzer = false;
+                  crossTargets = [];
+                  cache.enable = false;
+                };
+              in
+                (harbor-rs.lib.mkDevShells {
+                  inherit pkgs;
+                  inherit (msrvToolchain) craneLib;
+                  cross = harbor-rs.lib.mkCross {
+                    inherit pkgs system;
+                    enableOsxcross = false;
+                  };
+                  opencodeLsp.enable = false;
+                  extraEnv = {
+                    RUSTFLAGS = "";
+                    CARGO_ENCODED_RUSTFLAGS = "";
+                  };
+                }).default;
+
+              default = publicCraneLib.devShell {
+                checks = self.checks.${system};
+                packages = with pkgs;
+                  [
+                    treefmtEval.config.build.wrapper
+                    alejandra
+                    cargo-audit
+                    cargo-deny
+                    cargo-nextest
+                    actionlint
+                    git
+                    jq
+                    mdbook
+                    prettier
+                    pre-commit
+                    rust-analyzer
+                    taplo
+                  ]
+                  ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.bubblewrap pkgs.nix pkgs.sqlite]
+                  ++ pre-commit-check.enabledPackages;
+                inherit (pre-commit-check) shellHook;
+              };
+
+              docs = publicCraneLib.devShell {
+                # Rustdoc needs the Rust dependency inputs, not the site generator or
+                # repository hooks. Site builds retain their own Plinth dependency.
+                inputsFrom = [publicCargoArtifacts];
+                packages = [pkgs.mdbook];
+              };
+            };
+          };
         };
       };
-    })
-    // {
-      lib = {
-        mkReviewTools = args: import ./nix/review-tools.nix ({source = self;} // args);
-        simitModule = import ./nix/simit-module.nix {lib = nixpkgs.lib;};
-        mkSimitConfig = import ./nix/simit-config.nix {lib = nixpkgs.lib;};
-        mkUpdateConfig = import ./nix/update-config.nix {lib = nixpkgs.lib;};
-      };
-      nixosModules.updater = {
-        lib,
-        pkgs,
-        ...
-      }: {
-        imports = [./nix/updater.nix];
-        services.simit-updater.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+
+      partitionedAttrs = {
+        checks = "dev";
+        devShells = "dev";
+        formatter = "dev";
       };
     };
 }
