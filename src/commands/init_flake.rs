@@ -535,8 +535,10 @@ fn check_files(
             let path = workspace_root.join(&file.relative_path);
             match fs::read_to_string(&path) {
                 Ok(actual) => {
-                    let missing = flake::custom_wiring_mismatches(
+                    let dev_flake = fs::read_to_string(workspace_root.join("dev/flake.nix")).ok();
+                    let missing = flake::custom_wiring_mismatches_with_dev_flake(
                         &actual,
+                        dev_flake.as_deref(),
                         &cfg.flake,
                         flake_requires_docs_shell(workspace_root, &actual)?,
                     );
@@ -593,7 +595,8 @@ fn check_files(
                 // single-target flake would satisfy) is only valid for the
                 // single-target path.
                 if actual == file.content
-                    || (!cross && flake::has_required_wiring_with_audit_tools(&actual, audit_tools))
+                    || (!cross
+                        && flake::has_required_wiring_in_root(workspace_root, &actual, audit_tools))
                 {
                     continue;
                 }

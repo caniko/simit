@@ -578,9 +578,17 @@ impl Facts {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
         };
-        if fs::read_to_string(root.join("flake.nix"))
-            .is_ok_and(|content| crate::render::flake::has_required_wiring(&content))
-        {
+        if fs::read_to_string(root.join("flake.nix")).is_ok_and(|content| {
+            crate::render::flake::has_required_wiring_in_root(
+                root,
+                &content,
+                crate::render::flake::AuditTools {
+                    audit: true,
+                    deny: false,
+                    pyo3: false,
+                },
+            )
+        }) {
             self.generated(
                 coordinate,
                 "flake.wiring",

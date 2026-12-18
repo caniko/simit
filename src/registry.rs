@@ -869,7 +869,15 @@ pub(crate) fn detect_flake_status(workspace_root: &Path) -> FeatureStatus {
         };
     };
 
-    if !flake::has_required_wiring(&content) {
+    if !flake::has_required_wiring_in_root(
+        workspace_root,
+        &content,
+        flake::AuditTools {
+            audit: true,
+            deny: false,
+            pyo3: false,
+        },
+    ) {
         return FeatureStatus::Absent;
     }
 
