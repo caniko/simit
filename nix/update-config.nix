@@ -79,12 +79,12 @@
     && validPrefix profile.rollout.maintenanceRefPrefix
     && lib.all validGlob (profile.select.includePaths ++ profile.select.excludePaths)
     && lib.all lib.id (lib.mapAttrsToList (key: override:
-      coordinate key
-      && requirements override.requiredChecks
-      && (override.targetBranch == null || validBranch override.targetBranch)
-      && (override.enable || (override.reason != null && builtins.match "[[:space:]]*" override.reason == null))
-      && (override.blocker == null || !override.enable))
-    profile.projectOverrides);
+        coordinate key
+        && requirements override.requiredChecks
+        && (override.targetBranch == null || validBranch override.targetBranch)
+        && (override.enable || (override.reason != null && builtins.match "[[:space:]]*" override.reason == null))
+        && (override.blocker == null || !override.enable))
+      profile.projectOverrides);
   validForge = forge:
     absolute forge.adapter.program
     && (forge.adapterSha256 != null || lib.hasPrefix "/nix/store/" forge.adapter.program)
