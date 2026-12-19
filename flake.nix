@@ -2,7 +2,7 @@
   description = "Semver-aware git commit helper for Rust projects";
 
   inputs = {
-    harbor-rs.url = "github:caniko/harbor-rs/a65fc1b30ae9cd9bce0eab45d9fcb1f0c4cc2d2a";
+    harbor-rs.url = "github:caniko/harbor-rs/d43ae828e6c33744f744b1d84df8e632c6cee4a9";
 
     nixpkgs.follows = "harbor-rs/nixpkgs";
     rust-overlay.follows = "harbor-rs/rust-overlay";
@@ -11,7 +11,7 @@
 
     # Static project-site source only (plinth-project is built via crane below).
     plinth = {
-      url = "github:caniko/plinth/7ee19cff0f32637071b8b0e5badb8099ee8511fc";
+      url = "github:caniko/plinth/189572e2740296244ac5ebd2f6a6d3ed0c767cf0";
       flake = false;
     };
   };

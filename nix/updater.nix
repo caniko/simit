@@ -68,37 +68,38 @@ in {
     users.groups = lib.mkIf (cfg.user == "simit-updater") {simit-updater = {};};
     environment.systemPackages = [cfg.package];
     environment.etc."simit/updates.json".source = policy;
-    systemd.services = lib.mapAttrs' (name: profile:
-      lib.nameValuePair "simit-updater-${name}" {
-        description = "Qualify and deploy Simit profile ${name}";
-        wants = ["network-online.target"];
-        after = ["network-online.target"];
-        path = [cfg.sandboxPackage pkgs.bash pkgs.sqlite] ++ cfg.runtimePackages;
-        environment.HOME = user.home;
-        serviceConfig = {
-          Type = "oneshot";
-          User = cfg.user;
-          Group = user.group;
-          UMask = "0077";
-          NoNewPrivileges = true;
-          PrivateTmp = true;
-          ProtectSystem = "strict";
-          ProtectHome = "read-only";
-          ReadWritePaths = [desired.workspaces.${profile.workspace}.stateDirectory];
-          ExecStart = lib.escapeShellArgs ["${cfg.package}/bin/simit" "projects" "update" "--config" policy "--profile" name "--push" "--json" "--wait-seconds" (toString cfg.waitSeconds)];
-          TimeoutStartSec = "infinity";
-        };
-      })
-    desired.profiles;
+    systemd.services =
+      lib.mapAttrs' (name: profile:
+        lib.nameValuePair "simit-updater-${name}" {
+          description = "Qualify and deploy Simit profile ${name}";
+          wants = ["network-online.target"];
+          after = ["network-online.target"];
+          path = [cfg.sandboxPackage pkgs.bash pkgs.sqlite] ++ cfg.runtimePackages;
+          environment.HOME = user.home;
+          serviceConfig = {
+            Type = "oneshot";
+            User = cfg.user;
+            Group = user.group;
+            UMask = "0077";
+            NoNewPrivileges = true;
+            PrivateTmp = true;
+            ProtectSystem = "strict";
+            ProtectHome = "read-only";
+            ReadWritePaths = [desired.workspaces.${profile.workspace}.stateDirectory];
+            ExecStart = lib.escapeShellArgs ["${cfg.package}/bin/simit" "projects" "update" "--config" policy "--profile" name "--push" "--json" "--wait-seconds" (toString cfg.waitSeconds)];
+            TimeoutStartSec = "infinity";
+          };
+        })
+      desired.profiles;
     systemd.timers = lib.mkIf (cfg.schedule != null) (lib.mapAttrs' (name: _:
-      lib.nameValuePair "simit-updater-${name}" {
-        wantedBy = ["timers.target"];
-        timerConfig = {
-          OnCalendar = cfg.schedule;
-          Persistent = true;
-          RandomizedDelaySec = "5m";
-        };
-      })
-    desired.profiles);
+        lib.nameValuePair "simit-updater-${name}" {
+          wantedBy = ["timers.target"];
+          timerConfig = {
+            OnCalendar = cfg.schedule;
+            Persistent = true;
+            RandomizedDelaySec = "5m";
+          };
+        })
+      desired.profiles);
   };
 }
