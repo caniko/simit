@@ -70,11 +70,9 @@ impl StepCondition {
             }
             Self::SelfHostedRunner => "runner.environment == 'self-hosted'",
             Self::HostedRunner => "runner.environment != 'self-hosted'",
-            Self::ProtectedEvent => {
-                "(github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected)"
-            }
+            Self::ProtectedEvent => super::k8s_profile::TRUSTED_EVENT_PREDICATE,
             Self::SelfHostedSandboxedProtectedNarPublisher => {
-                "runner.environment == 'self-hosted' && steps.canix-k8s-preflight.outputs.sandbox == 'true' && ((github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected))"
+                super::k8s_profile::NAR_PUBLISH_PREDICATE
             }
         }
     }

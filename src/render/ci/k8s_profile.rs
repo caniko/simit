@@ -89,9 +89,19 @@ pub const ALLOWED_HOSTED_UBUNTU_FALLBACKS: &[&str] =
 /// Default hosted Ubuntu `x86_64` fallback when `[ci].runner` is omitted.
 pub const DEFAULT_HOSTED_UBUNTU_FALLBACK: &str = "ubuntu-latest";
 
-/// Exact trusted-event predicate for `canix-k8s-v1` routing.
-/// Built strictly from GitHub event metadata; zero event-payload interpolation.
-pub const TRUSTED_EVENT_PREDICATE: &str = "(github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected)";
+// Missing metadata must not compare equal to false via Actions' loose equality.
+macro_rules! trusted_event {
+    () => {
+        "toJSON(github.event.repository.fork) == 'false' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+    };
+}
+/// Exact trusted-event predicate for `canix-k8s-v1` routing and publication.
+pub const TRUSTED_EVENT_PREDICATE: &str = trusted_event!();
+pub(super) const NAR_PUBLISH_PREDICATE: &str = concat!(
+    "runner.environment == 'self-hosted' && steps.canix-k8s-preflight.outputs.sandbox == 'true' && (",
+    trusted_event!(),
+    ")"
+);
 
 /// Exact `concurrency.group` expression emitted for `canix-k8s-v1` workflows.
 /// Shared with `projects_update::github` admission so renderer and updater
@@ -1288,9 +1298,13 @@ pub fn validate_qualification_workflow_security(
     allow_public_k8s_pool: bool,
 ) -> Result<()> {
     let parsed: serde_yaml::Value = serde_yaml::from_str(workflow_yaml)?;
-    if let Some(on) = parsed.get("on").and_then(serde_yaml::Value::as_mapping)
-        && on.contains_key(serde_yaml::Value::String("pull_request_target".into()))
-    {
+    if parsed.get("on").is_some_and(|on| {
+        on.as_str() == Some("pull_request_target")
+            || on.get("pull_request_target").is_some()
+            || on
+                .as_sequence()
+                .is_some_and(|events| events.iter().any(|e| e == "pull_request_target"))
+    }) {
         bail!("canix-k8s-v1 qualification workflow must never trigger on pull_request_target");
     }
     if workflow_yaml.contains("secrets: inherit") {
@@ -1362,6 +1376,8 @@ pub fn validate_qualification_workflow_security(
                     "canix-k8s-v1 {context} expression `{trimmed}` is not a static catalog runner expression"
                 );
             }
+        } else if !is_github_hosted_runner_label(value.trim()) {
+            bail!("canix-k8s-v1 {context} must use a hosted label or a gated catalog expression");
         }
         Ok(())
     };
@@ -1385,50 +1401,43 @@ pub fn validate_qualification_workflow_security(
                     CANIX_K8S_PUBLIC_V1.label
                 );
             }
-            if let Some(runs_on) = job_val.get("runs-on") {
-                if let Some(s) = runs_on.as_str() {
-                    validate_runner_value(s, true, &format!("job `{job_name}` runs-on"))?;
-                } else if let Some(seq) = runs_on.as_sequence() {
-                    for item in seq {
-                        if let Some(s) = item.as_str() {
-                            validate_runner_value(s, true, &format!("job `{job_name}` runs-on"))?;
-                        }
+            let Some(runs_on) = job_val.get("runs-on") else {
+                continue;
+            };
+            let Some(label) = runs_on.as_str() else {
+                bail!("canix-k8s-v1 job `{job_name}` requires a single runner expression");
+            };
+            validate_runner_value(label, true, &format!("job `{job_name}` runs-on"))?;
+            if label.trim() != "${{ matrix.runner }}" {
+                continue;
+            }
+            let matrix = &job_val["strategy"]["matrix"];
+            let context = format!("job `{job_name}` matrix.runner");
+            let mut found = false;
+            for key in ["runner", "include"] {
+                let Some(values) = matrix.get(key) else {
+                    continue;
+                };
+                let Some(rows) = values.as_sequence() else {
+                    bail!("{context} requires a static matrix");
+                };
+                for row in rows {
+                    let value = if key == "include" {
+                        row.get("runner")
+                    } else {
+                        Some(row)
+                    };
+                    if let Some(value) = value {
+                        let Some(runner) = value.as_str() else {
+                            bail!("{context} requires scalar runner labels");
+                        };
+                        validate_runner_value(runner, false, &context)?;
+                        found = true;
                     }
                 }
             }
-            if let Some(matrix) = job_val
-                .get("strategy")
-                .and_then(|s| s.get("matrix"))
-                .and_then(serde_yaml::Value::as_mapping)
-            {
-                if let Some(runners) = matrix
-                    .get(serde_yaml::Value::String("runner".into()))
-                    .and_then(serde_yaml::Value::as_sequence)
-                {
-                    for item in runners {
-                        if let Some(s) = item.as_str() {
-                            validate_runner_value(
-                                s,
-                                false,
-                                &format!("job `{job_name}` matrix.runner"),
-                            )?;
-                        }
-                    }
-                }
-                if let Some(includes) = matrix
-                    .get(serde_yaml::Value::String("include".into()))
-                    .and_then(serde_yaml::Value::as_sequence)
-                {
-                    for row in includes {
-                        if let Some(s) = row.get("runner").and_then(serde_yaml::Value::as_str) {
-                            validate_runner_value(
-                                s,
-                                false,
-                                &format!("job `{job_name}` matrix.include.runner"),
-                            )?;
-                        }
-                    }
-                }
+            if !found {
+                bail!("{context} has no static runner choices");
             }
         }
     }

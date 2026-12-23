@@ -16,7 +16,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rnix::ast::{Attr, AttrSet, Entry, Expr, HasEntry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -161,7 +161,7 @@ pub fn run(command: &OffloadMigrateCommand) -> Result<()> {
     let plan = plan_offload_migration(&target, command.allow_host_policy_retirement)?;
 
     if command.apply {
-        if command.diff {
+        if command.diff && !command.json {
             let diff = plan.render_diff();
             if !diff.is_empty() {
                 print!("{diff}");
@@ -359,7 +359,7 @@ pub fn plan_offload_migration(
         }
         RepoTargetFile::Missing => None,
     };
-    let cargo_policy =
+    let mut cargo_policy =
         detect_cargo_replacement_policy(flake_content.as_deref(), allow_host_policy_retirement);
 
     // (a) & (b): .envrc hygiene
@@ -389,13 +389,16 @@ pub fn plan_offload_migration(
         RepoTargetFile::Missing => {}
     }
 
-    // (c): .cargo/config.toml or .cargo/config lossless deduplication
-    for candidate in [".cargo/config.toml", ".cargo/config"] {
+    // Cargo prefers the extensionless file. Never rewrite a shadowed config.
+    for candidate in [".cargo/config", ".cargo/config.toml"] {
         let rel = PathBuf::from(candidate);
         match inspect_repo_contained_file(&repo_root, &rel)? {
             RepoTargetFile::Regular(path) => {
                 let content = fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?;
+                if let Some(report) = project_config(&repo_root)? {
+                    report.constrain(&repo_root, &rel, &content, &mut cargo_policy)?;
+                }
                 plan_cargo_config_migration(
                     &rel,
                     &content,
@@ -403,6 +406,7 @@ pub fn plan_offload_migration(
                     &mut edits,
                     &mut findings,
                 );
+                break;
             }
             RepoTargetFile::SymlinkRefused => {
                 findings.push(MigrationFinding {
@@ -413,6 +417,7 @@ pub fn plan_offload_migration(
                     message: "refusing automatic edit: Cargo config path or parent directory is a symlink or escapes repository root"
                         .to_owned(),
                 });
+                break;
             }
             RepoTargetFile::Missing => {}
         }
@@ -1150,6 +1155,91 @@ struct CargoReplacementPolicy {
     harbor_dev_profile: bool,
     harbor_native_linker_targets: BTreeSet<&'static str>,
     host_jobs_policy: bool,
+}
+
+// The worker projection is evidence, not replacement checkout content. In
+// particular, its per-worker parallelism must never end up in the project.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Projection {
+    schema_version: u32,
+    workspace_root: PathBuf,
+    working_dir: PathBuf,
+    eligible_for_remote: bool,
+    project_cargo_home_override: Option<String>,
+    files: Vec<ProjectedFile>,
+    removed_keys: Vec<Removal>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectedFile {
+    rel_path: PathBuf,
+    original_digest: String,
+}
+
+#[derive(Deserialize)]
+struct Removal {
+    file: PathBuf,
+    key: String,
+}
+
+fn project_config(root: &Path) -> Result<Option<Projection>> {
+    let output = Command::new("harbor-rs")
+        .args(["offload", "project-config", "--json", "--workspace-root"])
+        .arg(root)
+        .arg("--working-dir")
+        .arg(root)
+        .output();
+    let output = match output {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("harbor-rs not installed; checking local Cargo policy only");
+            return Ok(None);
+        }
+        result => result.context("running harbor-rs offload project-config")?,
+    };
+    ensure!(
+        output.status.success(),
+        "harbor-rs offload project-config failed: {}",
+        output.status
+    );
+    serde_json::from_slice(&output.stdout)
+        .map(Some)
+        .context("invalid harbor-rs project-config report")
+}
+
+impl Projection {
+    fn constrain(
+        &self,
+        root: &Path,
+        rel: &Path,
+        content: &str,
+        policy: &mut CargoReplacementPolicy,
+    ) -> Result<()> {
+        ensure!(
+            self.schema_version == 1 && self.workspace_root == root && self.working_dir == root,
+            "unexpected Harbor projection version or workspace"
+        );
+        let mut files = self.files.iter().filter(|file| file.rel_path == rel);
+        ensure!(
+            files
+                .next()
+                .is_some_and(|file| file.original_digest == sha256_hex(content.as_bytes()))
+                && files.next().is_none(),
+            "missing, stale or ambiguous Harbor projection for {}",
+            rel.display()
+        );
+        if !self.eligible_for_remote || self.project_cargo_home_override.is_some() {
+            policy.harbor_native_linker_targets.clear();
+            policy.harbor_dev_profile = false;
+        }
+        policy.host_jobs_policy &= self.eligible_for_remote
+            && self
+                .removed_keys
+                .iter()
+                .any(|key| key.file == rel && key.key == "build.jobs");
+        Ok(())
+    }
 }
 
 fn cast_nix_node<T: rnix::ast::AstNode>(node: rnix::SyntaxNode) -> Option<T> {

@@ -397,6 +397,8 @@ foo = { path = "vendor/foo" }
     init_git_repo(dir2.path());
     fs::create_dir_all(dir2.path().join(".cargo")).expect("mkdir");
     fs::write(dir2.path().join(".cargo/config"), "[build]\njobs = 2\n").expect("write");
+    let shadowed = dir2.path().join(".cargo/config.toml");
+    fs::write(&shadowed, "[build]\njobs = 8\n").unwrap();
     commit_all(dir2.path(), "initial");
     let plan2_no_flag = plan_offload_migration(dir2.path(), false).expect("plan2 no flag");
     assert!(!plan2_no_flag.has_pending_edits());
@@ -413,6 +415,14 @@ foo = { path = "vendor/foo" }
             .hunks
             .iter()
             .any(|h| h.rule_id == "cargo-config.remove-build-jobs-clamp")
+    );
+    apply_offload_migration(&plan2).unwrap();
+    assert_eq!(fs::read_to_string(shadowed).unwrap(), "[build]\njobs = 8\n");
+    assert!(
+        plan_offload_migration(dir2.path(), true)
+            .unwrap()
+            .render_diff()
+            .is_empty()
     );
 }
 

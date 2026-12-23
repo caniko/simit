@@ -336,7 +336,7 @@ fn placement_only_preserves_names_dual_path_preflight_and_zero_public_pool_by_de
     assert!(ci_yaml.contains("persist-credentials: false"));
     // Deterministic protected-event runs-on; NO public pool by default.
     assert!(ci_yaml.contains(
-        "runs-on: ${{ (((github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected)) && vars.CANIX_K8S_CPU_V1_ENABLED == 'true') && 'canix-k8s-cpu-v1' || 'ubuntu-24.04' }}"
+        "runs-on: ${{ ((toJSON(github.event.repository.fork) == 'false' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) && vars.CANIX_K8S_CPU_V1_ENABLED == 'true') && 'canix-k8s-cpu-v1' || 'ubuntu-24.04' }}"
     ));
     assert!(!ci_yaml.contains("canix-k8s-public-v1"));
     assert!(!ci_yaml.contains("CANIX_K8S_PUBLIC_V1_ENABLED"));
@@ -436,7 +436,7 @@ fn quarantined_public_pool_is_opt_in_zero_secret_and_never_enters_kvm_or_trusted
     let yaml = &files[0].content;
 
     // Main test job allows canix-k8s-public-v1 strictly on UNTRUSTED events when var is true.
-    assert!(yaml.contains("(!((github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected)) && vars.CANIX_K8S_PUBLIC_V1_ENABLED == 'true') && 'canix-k8s-public-v1'"));
+    assert!(yaml.contains("(!(toJSON(github.event.repository.fork) == 'false' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) && vars.CANIX_K8S_PUBLIC_V1_ENABLED == 'true') && 'canix-k8s-public-v1'"));
     // Secret-bearing gate must NEVER route to canix-k8s-public-v1!
     let secret_gate_section = yaml
         .split("  gate-secret-gate:")
@@ -462,7 +462,7 @@ fn quarantined_public_pool_is_opt_in_zero_secret_and_never_enters_kvm_or_trusted
 
     // Quarantined NAR output step is gated strictly on protected + self-hosted + sandbox==true.
     assert!(yaml.contains(
-        "runner.environment == 'self-hosted' && steps.canix-k8s-preflight.outputs.sandbox == 'true' && ((github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected))"
+        "runner.environment == 'self-hosted' && steps.canix-k8s-preflight.outputs.sandbox == 'true' && (toJSON(github.event.repository.fork) == 'false' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))"
     ));
     k8s_profile::validate_qualification_workflow_security(yaml, true).expect("security invariants");
 }
@@ -1105,6 +1105,28 @@ jobs:
     assert!(
         k8s_profile::validate_qualification_workflow_security(non_catalog_expr_wf, false).is_err()
     );
+    for job in [
+        "runs-on: canix-k8s-cpu-v1",
+        "runs-on: [self-hosted, linux]",
+        "runs-on: {group: canix-k8s-trusted}",
+        "runs-on: ${{ matrix.runner }}\n    strategy: {matrix: {runner: [canix-k8s-kvm-v1]}}",
+        "runs-on: ${{ matrix.runner }}\n    strategy: {matrix: {include: [{runner: [self-hosted]}]}}",
+        "runs-on: ${{ matrix.runner }}\n    strategy:\n      matrix: ${{ fromJSON(inputs.matrix) }}",
+    ] {
+        let workflow = format!("on: pull_request\njobs:\n  test:\n    {job}\n");
+        assert!(
+            k8s_profile::validate_qualification_workflow_security(&workflow, true).is_err(),
+            "{job}"
+        );
+    }
+    for event in [
+        "pull_request_target",
+        "[push, pull_request_target]",
+        "{pull_request_target: null}",
+    ] {
+        let workflow = format!("on: {event}\njobs:\n  test:\n    runs-on: ubuntu-latest\n");
+        assert!(k8s_profile::validate_qualification_workflow_security(&workflow, false).is_err());
+    }
 
     // 3. Non-hosted custom labels on non-x86_64-linux systems are rejected; hosted labels pass.
     let bad_arm_cfg = r#"[ci]
