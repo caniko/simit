@@ -1708,6 +1708,9 @@ fn scope3_consolidation_limits_local_ci_explicit_groups_and_preflight_exec_regre
             let fake_nix_store = sandbox.path().join("nix-store");
             let fake_nix_db = sandbox.path().join("db.sqlite");
             let fake_manifest = sandbox.path().join("runner-tier.json");
+            let fake_daemon_sock = sandbox.path().join("nix-daemon.sock");
+            let _fake_daemon_listener = std::os::unix::net::UnixListener::bind(&fake_daemon_sock)
+                .expect("bind fake nix-daemon socket");
             let gh_env = sandbox.path().join("github_env");
             let gh_out = sandbox.path().join("github_output");
             let runner_tmp = sandbox.path().join("tmp");
@@ -1741,6 +1744,7 @@ fn scope3_consolidation_limits_local_ci_explicit_groups_and_preflight_exec_regre
                 .arg(&rewritten)
                 .env("PATH", path_env)
                 .env("NIX_REMOTE", "local")
+                .env("NIX_DAEMON_SOCKET_PATH", &fake_daemon_sock)
                 .env("RUNNER_TEMP", &runner_tmp)
                 .env("GITHUB_ENV", &gh_env)
                 .env("GITHUB_OUTPUT", &gh_out)
