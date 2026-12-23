@@ -418,11 +418,11 @@ foo = { path = "vendor/foo" }
     );
     apply_offload_migration(&plan2).unwrap();
     assert_eq!(fs::read_to_string(shadowed).unwrap(), "[build]\njobs = 8\n");
-    assert!(
+    assert_eq!(
         plan_offload_migration(dir2.path(), true)
             .unwrap()
-            .render_diff()
-            .is_empty()
+            .render_diff(),
+        ""
     );
 }
 
