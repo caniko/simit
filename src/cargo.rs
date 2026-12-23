@@ -135,6 +135,8 @@ pub struct Dependency {
     #[serde(default)]
     pub uses_default_features: bool,
     #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
     pub target: Option<String>,
     /// Renamed dependency alias (`package = "real"` with a different key).
     /// Directory-based local mapping already resolves the real package, so this

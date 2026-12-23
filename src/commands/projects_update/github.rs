@@ -2,6 +2,7 @@
 use super::schema::{
     AdapterRequest, AdapterResponse, Change, Check, Requirement, credential_bytes,
 };
+use crate::render::ci::k8s_profile;
 use crate::render::ci::step_conditions::{PushOutcome, StepCondition, is_optional_step};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
@@ -310,6 +311,7 @@ fn step_outcome(step: &serde_yaml::Value, default_branch: bool) -> Result<StepOu
         PushOutcome::Runs => StepOutcome::Success,
         PushOutcome::DefaultBranch if default_branch => StepOutcome::Success,
         PushOutcome::DefaultBranch | PushOutcome::Skipped => StepOutcome::Skipped,
+        PushOutcome::RunnerScoped => StepOutcome::Either,
     })
 }
 
@@ -578,12 +580,14 @@ fn admit_concurrency(
             .is_some_and(|patterns| patterns.len() == 1 && patterns[0].as_str() == Some("**"));
     let prebuild = group
         == "${{ github.workflow_ref }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-prebuild";
+    let k8s_profile_group = group == k8s_profile::K8S_CONCURRENCY_GROUP;
     // ponytail: prove only these path/ref-scoped forms (including generated CI).
     // Other expressions need a provider-native concurrency evaluator. Even
     // cancel-in-progress:false replaces pending runs in a shared group.
     ensure!(
         (aggregate
             || prebuild
+            || k8s_profile_group
             || matches!(
                 group,
                 "${{ github.workflow_ref }}"
@@ -593,7 +597,20 @@ fn admit_concurrency(
             ))
             && concurrency
                 .get("cancel-in-progress")
-                .is_none_or(|value| value.as_bool().is_some() || (prebuild && matches!(value.as_str(), Some("${{ !inputs.release && (github.event_name == 'push' || github.event_name == 'pull_request') }}" | "${{ github.event_name == 'push' || github.event_name == 'pull_request' }}")))),
+                .is_none_or(|value| {
+                    value.as_bool().is_some()
+                        || (k8s_profile_group
+                            && value.as_str()
+                                == Some(k8s_profile::K8S_CONCURRENCY_CANCEL_IN_PROGRESS))
+                        || (prebuild
+                            && matches!(
+                                value.as_str(),
+                                Some(
+                                    "${{ !inputs.release && (github.event_name == 'push' || github.event_name == 'pull_request') }}"
+                                        | "${{ github.event_name == 'push' || github.event_name == 'pull_request' }}"
+                                )
+                            ))
+                }),
         "workflow concurrency is not provably isolated by workflow path and qualification ref"
     );
     Ok(())
@@ -805,7 +822,9 @@ fn admit_new_workflows(
         }
         for (prefix, names) in &defined {
             for name in references(&file.content, prefix)? {
-                if name != "GITHUB_TOKEN" && !names.contains(name) {
+                let optional_k8s_toggle =
+                    *prefix == "vars." && k8s_profile::is_k8s_catalog_enable_var(name);
+                if name != "GITHUB_TOKEN" && !optional_k8s_toggle && !names.contains(name) {
                     missing.insert(format!("{prefix}{name}"));
                 }
             }
@@ -844,7 +863,13 @@ fn runner_labels(job: &serde_yaml::Value) -> Result<Vec<Vec<String>>> {
     let mut sets = Vec::new();
     for value in values {
         let labels = match value {
-            serde_yaml::Value::String(label) => vec![label],
+            serde_yaml::Value::String(label) => {
+                if let Some(fallback) = k8s_profile::parse_k8s_runs_on_hosted_fallback(&label) {
+                    vec![fallback.to_owned()]
+                } else {
+                    vec![label]
+                }
+            }
             serde_yaml::Value::Sequence(items) => items
                 .iter()
                 .map(|item| item.as_str().map(str::to_owned))
@@ -2666,6 +2691,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn generated_k8s_profile_concurrency_and_catalog_runs_on_are_admitted_fail_closed() {
+        use crate::{
+            cli::{CiProvider, Platform, Runtime},
+            config::RunnerProfile,
+            render::ci::{self, CiOptions, FilesRequest, SelfCheckOptions},
+            user_config::{ResolvedCiRunners, ResolvedRunner},
+        };
+        let package = serde_json::from_value(json!({
+            "id":"demo", "name":"demo", "version":"0.1.0", "manifest_path":"/demo/Cargo.toml"
+        }))
+        .unwrap();
+        let runner = ResolvedRunner {
+            name: None,
+            labels: vec!["ubuntu-24.04".into()],
+        };
+        let runners = ResolvedCiRunners {
+            ci: runner.clone(),
+            release: runner,
+            windows: None,
+        };
+        let files = ci::primary_files(FilesRequest {
+            provider: CiProvider::Actions,
+            platform: Platform::Github,
+            crow: &CrowCiConfig::default(),
+            runtime: Runtime::Nix,
+            package: &package,
+            file_suffix: None,
+            self_check: SelfCheckOptions {
+                enabled: false,
+                release: false,
+                runner_override: None,
+                windows_runner_override: None,
+                packages: &[],
+                workspace: false,
+            },
+            runners: &runners,
+            step_runners: &BTreeMap::default(),
+            options: CiOptions {
+                runner_profile: Some(RunnerProfile::CanixK8sV1),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let generated = &files[0];
+        let path = generated.relative_path.to_str().unwrap();
+        let source = |content: &str| {
+            json!({"path":path,"type":"file","encoding":"base64",
+            "content":base64::engine::general_purpose::STANDARD.encode(content)})
+        };
+        // Generated k8s profile workflow passes push_workflow admission (concurrency + step outcomes).
+        assert!(push_workflow(path, &source(&generated.content), Some("trunk")).unwrap());
+        // Static catalog runs-on expression resolves strictly to its validated hosted fallback.
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&generated.content).unwrap();
+        let labels = runner_labels(&parsed["jobs"]["test"]).unwrap();
+        assert_eq!(labels, vec![vec!["ubuntu-24.04".to_owned()]]);
+        // Arbitrary non-catalog expression still fails closed!
+        let mut arbitrary_job = parsed["jobs"]["test"].clone();
+        arbitrary_job["runs-on"] =
+            serde_yaml::Value::String("${{ github.event.pull_request.title }}".into());
+        assert!(runner_labels(&arbitrary_job).is_err());
+        // Mutating cancel-in-progress to cancel protected pushes fails concurrency admission!
+        let unsafe_cancel = generated.content.replace(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            "cancel-in-progress: ${{ github.event_name == 'push' }}",
+        );
+        assert_ne!(unsafe_cancel, generated.content);
+        assert!(push_workflow(path, &source(&unsafe_cancel), Some("trunk")).is_err());
     }
 
     #[test]

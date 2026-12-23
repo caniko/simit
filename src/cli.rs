@@ -57,10 +57,63 @@ pub enum Commands {
     Monorepo(MonorepoCommand),
     #[command(about = "Apply deterministic simit project upgrades")]
     Upgrade(UpgradeCommand),
+    #[command(about = "Incremental repository hygiene for Canix build offload")]
+    Offload(OffloadCommand),
     #[command(about = "Print shell completion scripts")]
     Completions(CompletionsCommand),
     #[command(about = "Print a roff manpage for simit")]
     Man(ManCommand),
+}
+
+#[derive(Debug, Args)]
+pub struct OffloadCommand {
+    #[command(subcommand)]
+    pub action: OffloadAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OffloadAction {
+    #[command(
+        about = "Audit and incrementally clean up .envrc, .cargo/config[.toml], and flake.nix for offload hygiene"
+    )]
+    Migrate(OffloadMigrateCommand),
+}
+
+#[derive(Debug, Args)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Clap CLI flags for offload migrate (--check, --diff, --apply, --allow-host-policy-retirement, --json)"
+)]
+pub struct OffloadMigrateCommand {
+    #[arg(
+        long,
+        help = "Report-only verification; exit non-zero when safe migrations or refused ambiguous shell control flow exist"
+    )]
+    pub check: bool,
+    #[arg(
+        long,
+        help = "Print unified diffs annotated with SHA-256 digest-bound hunks"
+    )]
+    pub diff: bool,
+    #[arg(
+        long,
+        conflicts_with = "check",
+        help = "Apply digest-verified hunks atomically (requires a clean Git tree)"
+    )]
+    pub apply: bool,
+    #[arg(
+        long,
+        help = "Confirm host-local bounded defaults and runtime trust substitution are active so starvation .envrc hacks and stale flake.nix nixConfig keys may be retired"
+    )]
+    pub allow_host_policy_retirement: bool,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Target single Git repository root (defaults to current directory)"
+    )]
+    pub repo: Option<Utf8PathBuf>,
+    #[arg(long, help = "Emit machine-readable JSON migration plan and findings")]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

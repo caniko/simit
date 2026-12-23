@@ -345,14 +345,26 @@ pub fn run(command: InitCiCommand) -> Result<()> {
         } else {
             resolved.windows_runner.as_deref()
         };
-    let runners = user_config.resolve_ci_runners(
-        platform,
-        resolved.runtime,
-        runner_override,
-        windows_runner_override,
-        windows_packagers,
-    )?;
-    // Step-runner labels such as `atlas-nix-trusted` and `codeberg-small`
+    let runners = if resolved.runner_profile.is_some() {
+        if let Some(label) = runner_override {
+            ci::k8s_profile::hosted_ubuntu_fallback_for_label(label)?;
+        }
+        UserConfig::default().resolve_ci_runners(
+            platform,
+            resolved.runtime,
+            runner_override,
+            windows_runner_override,
+            windows_packagers,
+        )?
+    } else {
+        user_config.resolve_ci_runners(
+            platform,
+            resolved.runtime,
+            runner_override,
+            windows_runner_override,
+            windows_packagers,
+        )?
+    };
     // belong to the Forgejo/Crow runner fleet.  Reusing them for a GitHub
     // workflow produces a syntactically valid file that cannot be scheduled
     // on a hosted GitHub runner.  GitHub uses the resolved hosted runner for
@@ -391,60 +403,141 @@ pub fn run(command: InitCiCommand) -> Result<()> {
             packages.iter().collect::<Vec<_>>()
         };
     let mut files = Vec::new();
-    for (index, package) in generation_packages.into_iter().enumerate() {
-        let homebrew = if command.with_homebrew {
-            Some(homebrew_options(&cfg, &command.homebrew, package)?)
-        } else {
-            None
-        };
-        let chocolatey = if command.with_chocolatey {
-            Some(chocolatey_options(&cfg, &command.chocolatey, package)?)
-        } else {
-            None
-        };
-        let scoop = if command.with_scoop {
-            Some(scoop_options(&cfg, &command.scoop, package)?)
-        } else {
-            None
-        };
-        let package_options = CiOptions {
-            repository_checks: index == 0,
-            homebrew,
-            chocolatey,
-            scoop,
-            publish_crates: publish_crates && !coordinated && !release_plz,
-            package_scoped: multi_package_workspace,
-            workspace_strategy: resolved.workspace_strategy,
-            ..options.clone()
-        };
+    let k8s_consolidated = options
+        .k8s_profile_context()
+        .filter(|k8s| k8s.consolidation == crate::config::K8sConsolidation::Consolidated);
+    if let Some(k8s) = k8s_consolidated {
         let self_check_runner = self_check_runner_override(resolved.runner.as_deref(), &runners.ci);
         let self_check_windows_runner = runners.windows.as_ref().and_then(|runner| {
             self_check_runner_override(resolved.windows_runner.as_deref(), runner)
         });
-        let render_files = if command.primary_only {
-            ci::primary_files
-        } else {
-            ci::files
+        let consolidated_options = CiOptions {
+            repository_checks: true,
+            publish_crates: publish_crates && !coordinated && !release_plz,
+            package_scoped: false,
+            workspace_strategy: resolved.workspace_strategy,
+            ..options.clone()
         };
-        files.extend(render_files(ci::FilesRequest {
-            provider,
-            platform,
-            crow: &cfg.ci.crow,
-            runtime: resolved.runtime,
-            package,
-            file_suffix: multi_package_workspace.then_some(package.name.as_str()),
-            self_check: SelfCheckOptions {
-                enabled: self_check && index == 0,
+        let (ci_file, _plan) = ci::consolidation::render_consolidated_rust_workflow(
+            &packages,
+            SelfCheckOptions {
+                enabled: self_check,
                 release: cfg.release.github.is_some() || cfg.release.codeberg.is_some(),
                 runner_override: self_check_runner,
                 windows_runner_override: self_check_windows_runner,
                 packages: &resolved.packages,
                 workspace: resolved.workspace,
             },
-            runners: &runners,
-            options: package_options,
-            step_runners: &step_runners,
-        })?);
+            &runners,
+            &consolidated_options,
+            k8s,
+        )?;
+        files.push(ci_file);
+        if !command.primary_only {
+            for (index, package) in generation_packages.into_iter().enumerate() {
+                let homebrew = if command.with_homebrew {
+                    Some(homebrew_options(&cfg, &command.homebrew, package)?)
+                } else {
+                    None
+                };
+                let chocolatey = if command.with_chocolatey {
+                    Some(chocolatey_options(&cfg, &command.chocolatey, package)?)
+                } else {
+                    None
+                };
+                let scoop = if command.with_scoop {
+                    Some(scoop_options(&cfg, &command.scoop, package)?)
+                } else {
+                    None
+                };
+                let package_options = CiOptions {
+                    repository_checks: index == 0,
+                    homebrew,
+                    chocolatey,
+                    scoop,
+                    publish_crates: publish_crates && !coordinated && !release_plz,
+                    package_scoped: multi_package_workspace,
+                    workspace_strategy: resolved.workspace_strategy,
+                    ..options.clone()
+                };
+                files.extend(ci::non_qualification_files(ci::FilesRequest {
+                    provider,
+                    platform,
+                    crow: &cfg.ci.crow,
+                    runtime: resolved.runtime,
+                    package,
+                    file_suffix: multi_package_workspace.then_some(package.name.as_str()),
+                    self_check: SelfCheckOptions {
+                        enabled: false,
+                        release: cfg.release.github.is_some() || cfg.release.codeberg.is_some(),
+                        runner_override: self_check_runner,
+                        windows_runner_override: self_check_windows_runner,
+                        packages: &resolved.packages,
+                        workspace: resolved.workspace,
+                    },
+                    runners: &runners,
+                    options: package_options,
+                    step_runners: &step_runners,
+                })?);
+            }
+        }
+    } else {
+        for (index, package) in generation_packages.into_iter().enumerate() {
+            let homebrew = if command.with_homebrew {
+                Some(homebrew_options(&cfg, &command.homebrew, package)?)
+            } else {
+                None
+            };
+            let chocolatey = if command.with_chocolatey {
+                Some(chocolatey_options(&cfg, &command.chocolatey, package)?)
+            } else {
+                None
+            };
+            let scoop = if command.with_scoop {
+                Some(scoop_options(&cfg, &command.scoop, package)?)
+            } else {
+                None
+            };
+            let package_options = CiOptions {
+                repository_checks: index == 0,
+                homebrew,
+                chocolatey,
+                scoop,
+                publish_crates: publish_crates && !coordinated && !release_plz,
+                package_scoped: multi_package_workspace,
+                workspace_strategy: resolved.workspace_strategy,
+                ..options.clone()
+            };
+            let self_check_runner =
+                self_check_runner_override(resolved.runner.as_deref(), &runners.ci);
+            let self_check_windows_runner = runners.windows.as_ref().and_then(|runner| {
+                self_check_runner_override(resolved.windows_runner.as_deref(), runner)
+            });
+            let render_files = if command.primary_only {
+                ci::primary_files
+            } else {
+                ci::files
+            };
+            files.extend(render_files(ci::FilesRequest {
+                provider,
+                platform,
+                crow: &cfg.ci.crow,
+                runtime: resolved.runtime,
+                package,
+                file_suffix: multi_package_workspace.then_some(package.name.as_str()),
+                self_check: SelfCheckOptions {
+                    enabled: self_check && index == 0,
+                    release: cfg.release.github.is_some() || cfg.release.codeberg.is_some(),
+                    runner_override: self_check_runner,
+                    windows_runner_override: self_check_windows_runner,
+                    packages: &resolved.packages,
+                    workspace: resolved.workspace,
+                },
+                runners: &runners,
+                options: package_options,
+                step_runners: &step_runners,
+            })?);
+        }
     }
     if release_plz && !command.primary_only {
         files.extend(crate::render::release_plz::files(
@@ -501,7 +594,7 @@ pub fn run(command: InitCiCommand) -> Result<()> {
         && cfg.ci_owns_nix_build_matrix(platform)
         && !options.nix_builds.is_empty()
     {
-        files.push(ci::nix_build_matrix_file_with_nix_setup(
+        files.push(ci::nix_build_matrix_file_with_k8s_profile(
             platform,
             &runners.ci,
             &options.nix_builds,
@@ -510,6 +603,7 @@ pub fn run(command: InitCiCommand) -> Result<()> {
             &options.ci_nix_trusted_public_keys,
             &cfg.ci.nix_build,
             cfg.ci.nix_setup_action_ref.as_ref(),
+            cfg.ci.k8s_profile_context(),
         )?);
     }
     if !command.primary_only
@@ -525,7 +619,7 @@ pub fn run(command: InitCiCommand) -> Result<()> {
         ));
     }
     if !command.primary_only && !cfg.ci.target_smokes.is_empty() {
-        files.push(ci::target_smokes_file_with_nix_setup(
+        files.push(ci::target_smokes_file_with_k8s_profile(
             &runners.ci,
             &options.push_branches,
             (
@@ -534,6 +628,7 @@ pub fn run(command: InitCiCommand) -> Result<()> {
             ),
             &cfg.ci.target_smokes,
             cfg.ci.nix_setup_action_ref.as_ref(),
+            cfg.ci.k8s_profile_context(),
         )?);
     }
     if !command.primary_only && !cfg.ci.native_tests.is_empty() {
@@ -1244,18 +1339,31 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
     } else {
         Vec::new()
     };
-    let inferred_primary_runner = workflow_snapshots
-        .iter()
-        .filter(|snapshot| workflow_name(&snapshot.relative_path) != Some("pages"))
-        .find_map(literal_runner_from_workflow)
-        .filter(|labels| labels.len() == 1)
-        .and_then(|mut labels| labels.pop());
+    let inferred_primary_runner = if cfg.ci.runner_profile.is_some() {
+        None
+    } else {
+        workflow_snapshots
+            .iter()
+            .filter(|snapshot| workflow_name(&snapshot.relative_path) != Some("pages"))
+            .find_map(literal_runner_from_workflow)
+            .filter(|labels| labels.len() == 1)
+            .and_then(|mut labels| labels.pop())
+    };
     let runner = match platform {
-        Platform::Github if !system_runners.is_empty() => system_runners
-            .values()
-            .next()
-            .map(String::as_str)
-            .expect("validated non-empty native runner map"),
+        Platform::Github if !system_runners.is_empty() => {
+            if cfg.ci.runner_profile.is_some() {
+                system_runners.get("x86_64-linux").map_or(
+                    ci::k8s_profile::DEFAULT_HOSTED_UBUNTU_FALLBACK,
+                    String::as_str,
+                )
+            } else {
+                system_runners
+                    .values()
+                    .next()
+                    .map(String::as_str)
+                    .expect("validated non-empty native runner map")
+            }
+        }
         Platform::Github => command
             .runner
             .as_deref()
@@ -1304,12 +1412,16 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
         }
         crow_nix_only_files(&cfg, &crow, &ResolvedRunner::literal(&runner)?)?
     } else {
-        let generated = match platform {
-            Platform::Gitlab => project::GeneratedFile {
+        let generated = if platform == Platform::Gitlab {
+            project::GeneratedFile {
                 relative_path: PathBuf::from(".gitlab-ci.yml"),
                 content: ci::gitlab_nix_flake_workflow(),
-            },
-            _ => ci::nix_flake_ci_file_with_events(
+            }
+        } else {
+            if cfg.ci.runner_profile.is_some() && system_runners.is_empty() {
+                ci::k8s_profile::hosted_ubuntu_fallback_for_label(&runner)?;
+            }
+            ci::nix_flake_ci_file_with_k8s_profile(
                 platform,
                 &ResolvedRunner::literal(&runner)?,
                 &system_runners,
@@ -1317,7 +1429,8 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
                 &cfg.ci.components,
                 &cfg.ci.push_branches,
                 cfg.ci.nix_setup_action_ref.as_ref(),
-            )?,
+                cfg.ci.k8s_profile_context(),
+            )?
         };
         let mut files = if cfg.ci.nix_build.only {
             Vec::new()
@@ -1328,7 +1441,7 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
             && cfg.ci_owns_nix_build_matrix(platform)
             && !cfg.ci.nix_builds.is_empty()
         {
-            files.push(ci::nix_build_matrix_file_with_nix_setup(
+            files.push(ci::nix_build_matrix_file_with_k8s_profile(
                 platform,
                 &ResolvedRunner::literal(&runner)?,
                 &cfg.ci.nix_builds,
@@ -1337,6 +1450,7 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
                 &cfg.ci_cache_artifacts().trusted_public_keys,
                 &cfg.ci.nix_build,
                 cfg.ci.nix_setup_action_ref.as_ref(),
+                cfg.ci.k8s_profile_context(),
             )?);
         }
         if !command.primary_only && cfg.ci.publish_crates {
@@ -1368,12 +1482,13 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
         }
         if !command.primary_only && !cfg.ci.target_smokes.is_empty() {
             let cache = cfg.ci_cache_artifacts();
-            files.push(ci::target_smokes_file_with_nix_setup(
+            files.push(ci::target_smokes_file_with_k8s_profile(
                 &ResolvedRunner::literal(&runner)?,
                 &cfg.ci.push_branches,
                 (&cache.substituters, &cache.trusted_public_keys),
                 &cfg.ci.target_smokes,
                 cfg.ci.nix_setup_action_ref.as_ref(),
+                cfg.ci.k8s_profile_context(),
             )?);
         }
         if !command.primary_only && !cfg.ci.native_tests.is_empty() {
@@ -1628,13 +1743,26 @@ fn run_python(command: &InitCiCommand) -> Result<()> {
         .or_else(|| user_config.ci.tools.omnix.r#ref.clone())
         .unwrap_or_else(|| resolved.omnix_ref.clone());
     let options = resolved.ci_options(&cfg, false, omnix_ref.clone());
-    let runners = user_config.resolve_ci_runners(
-        platform,
-        resolved.runtime,
-        resolved.runner.as_deref(),
-        resolved.windows_runner.as_deref(),
-        false,
-    )?;
+    let runners = if resolved.runner_profile.is_some() {
+        if let Some(label) = resolved.runner.as_deref() {
+            ci::k8s_profile::hosted_ubuntu_fallback_for_label(label)?;
+        }
+        UserConfig::default().resolve_ci_runners(
+            platform,
+            resolved.runtime,
+            resolved.runner.as_deref(),
+            resolved.windows_runner.as_deref(),
+            false,
+        )?
+    } else {
+        user_config.resolve_ci_runners(
+            platform,
+            resolved.runtime,
+            resolved.runner.as_deref(),
+            resolved.windows_runner.as_deref(),
+            false,
+        )?
+    };
     let persisted_runner =
         self_check_runner_override(resolved.runner.as_deref(), &runners.ci).map(str::to_owned);
     let with_pypi_publish = resolved.with_pypi_publish;
@@ -1650,7 +1778,7 @@ fn run_python(command: &InitCiCommand) -> Result<()> {
         && cfg.ci_owns_nix_build_matrix(platform)
         && !options.nix_builds.is_empty()
     {
-        files.push(ci::nix_build_matrix_file_with_nix_setup(
+        files.push(ci::nix_build_matrix_file_with_k8s_profile(
             platform,
             &runners.ci,
             &options.nix_builds,
@@ -1659,6 +1787,7 @@ fn run_python(command: &InitCiCommand) -> Result<()> {
             &options.ci_nix_trusted_public_keys,
             &cfg.ci.nix_build,
             cfg.ci.nix_setup_action_ref.as_ref(),
+            cfg.ci.k8s_profile_context(),
         )?);
     }
     files.extend(prebuild_files(&cfg, cfg.ci.crow.format)?);

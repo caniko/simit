@@ -14,6 +14,9 @@ pub enum PushOutcome {
     Skipped,
     /// It runs on the repository's default branch and is skipped elsewhere.
     DefaultBranch,
+    /// It depends on the runner environment (ARC self-hosted vs hosted fallback)
+    /// or sandbox/protection state; either success or skip is valid.
+    RunnerScoped,
 }
 
 /// An `if:` expression of a generated step.
@@ -26,10 +29,14 @@ pub enum StepCondition {
     DefaultBranchPush,
     DefaultBranchPushOrRelease,
     DependencyDownloadFailed,
+    SelfHostedRunner,
+    HostedRunner,
+    ProtectedEvent,
+    SelfHostedSandboxedProtectedNarPublisher,
 }
 
 impl StepCondition {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 11] = [
         Self::Always,
         Self::NotCancelled,
         Self::Release,
@@ -37,6 +44,10 @@ impl StepCondition {
         Self::DefaultBranchPush,
         Self::DefaultBranchPushOrRelease,
         Self::DependencyDownloadFailed,
+        Self::SelfHostedRunner,
+        Self::HostedRunner,
+        Self::ProtectedEvent,
+        Self::SelfHostedSandboxedProtectedNarPublisher,
     ];
 
     /// The bare expression, as GitHub evaluates it.
@@ -56,6 +67,14 @@ impl StepCondition {
             }
             Self::DependencyDownloadFailed => {
                 "failure() && steps.simit-dependency-download.outcome == 'failure'"
+            }
+            Self::SelfHostedRunner => "runner.environment == 'self-hosted'",
+            Self::HostedRunner => "runner.environment != 'self-hosted'",
+            Self::ProtectedEvent => {
+                "(github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected)"
+            }
+            Self::SelfHostedSandboxedProtectedNarPublisher => {
+                "runner.environment == 'self-hosted' && steps.canix-k8s-preflight.outputs.sandbox == 'true' && ((github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected))"
             }
         }
     }
@@ -88,6 +107,10 @@ impl StepCondition {
             Self::DefaultBranchPush | Self::DefaultBranchPushOrRelease => {
                 PushOutcome::DefaultBranch
             }
+            Self::SelfHostedRunner
+            | Self::HostedRunner
+            | Self::ProtectedEvent
+            | Self::SelfHostedSandboxedProtectedNarPublisher => PushOutcome::RunnerScoped,
         }
     }
 

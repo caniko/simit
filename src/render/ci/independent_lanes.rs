@@ -1,4 +1,10 @@
 //! Parallel lanes separate Rust checks from optional full-flake checks.
+use super::consolidation::push_k8s_extra_setup_steps;
+use super::k8s_profile::{
+    cpu_runs_on_expr, env_references_secrets, hosted_ubuntu_fallback, is_hosted_cargo_jobs_clamp,
+    push_hosted_cargo_jobs_clamp_step, push_k8s_concurrency, push_k8s_nix_setup_steps,
+    push_quarantined_nar_output_step,
+};
 use super::{
     CHECKOUT_COMPAT_VERSION, CHECKOUT_VERSION, CiComponent, CiOptions, NIX_FORMAT_COMMAND, Package,
     Platform, ResolvedCiRunners, Runtime, SelfCheckOptions, github_action_version,
@@ -42,11 +48,20 @@ pub(super) fn render(
     push_generated_workflow_header(&mut workflow);
     push_required_secrets_header(&mut workflow, &options.required_secrets);
     push_ci_workflow_name(&mut workflow, package, options);
+    let k8s = options.k8s_profile_context();
     workflow.push_str("on:\n  push:\n");
     push_ci_branches(&mut workflow, &options.push_branches);
-    workflow.push_str("    tags-ignore: [\"**\"]\n  pull_request:\n\n");
+    if k8s.is_some() {
+        workflow.push_str("    tags-ignore: [\"**\"]\n  pull_request:\n  workflow_dispatch:\n\n");
+    } else {
+        workflow.push_str("    tags-ignore: [\"**\"]\n  pull_request:\n\n");
+    }
     push_github_read_permissions(&mut workflow, platform);
-    push_independent_source_concurrency(&mut workflow);
+    if k8s.is_some() {
+        push_k8s_concurrency(&mut workflow);
+    } else {
+        push_independent_source_concurrency(&mut workflow);
+    }
     workflow.push_str("jobs:\n");
     let mut lanes = vec!["rust"];
     if evaluation_enabled(runtime, options) {
@@ -64,14 +79,38 @@ pub(super) fn render(
         writeln!(workflow, "  {lane}:").expect("write");
         push_member_job_name(&mut workflow, package, options, lane);
         push_docs_gate_keys(&mut workflow, platform, &[]);
-        writeln!(workflow, "    runs-on: {}", runs_on(&runners.ci)).expect("write");
-        push_job_env(
-            &mut workflow,
-            platform,
-            lane_runtime,
-            &options.extra_env,
-            true,
-        );
+        let lane_runs_on = if let Some(k8s) = k8s {
+            let has_secrets =
+                !options.required_secrets.is_empty() || env_references_secrets(&options.extra_env);
+            cpu_runs_on_expr(
+                hosted_ubuntu_fallback(&runners.ci),
+                k8s.allow_public_k8s_pool,
+                has_secrets,
+            )
+        } else {
+            runs_on(&runners.ci)
+        };
+        writeln!(workflow, "    runs-on: {lane_runs_on}").expect("write");
+        let mut hosted_jobs_clamp: Option<String> = None;
+        let filtered_env: Vec<(String, String)>;
+        let job_env = if k8s.is_some() {
+            filtered_env = options
+                .extra_env
+                .iter()
+                .filter_map(|(k, v)| {
+                    if is_hosted_cargo_jobs_clamp(k, v) {
+                        hosted_jobs_clamp = Some(v.clone());
+                        None
+                    } else {
+                        Some((k.clone(), v.clone()))
+                    }
+                })
+                .collect();
+            &filtered_env[..]
+        } else {
+            &options.extra_env[..]
+        };
+        push_job_env(&mut workflow, platform, lane_runtime, job_env, true);
         workflow.push_str("    steps:\n");
         push_source_head_checkout(&mut workflow, &runners.ci);
         push_required_env_step(&mut workflow, &options.required_env);
@@ -88,18 +127,34 @@ pub(super) fn render(
             workflow.push_str("\n\n");
             continue;
         }
-        push_install_nix_step_with_cache(
-            &mut workflow,
-            platform,
-            &options.ci_nix_substituters,
-            &options.ci_nix_trusted_public_keys,
-            options.nix_setup_action_ref.as_ref(),
-        );
+        if k8s.is_some() {
+            push_k8s_nix_setup_steps(
+                &mut workflow,
+                &options.ci_nix_substituters,
+                &options.ci_nix_trusted_public_keys,
+                options.nix_setup_action_ref.as_ref(),
+            );
+            if let Some(jobs) = &hosted_jobs_clamp {
+                push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
+            }
+        } else {
+            push_install_nix_step_with_cache(
+                &mut workflow,
+                platform,
+                &options.ci_nix_substituters,
+                &options.ci_nix_trusted_public_keys,
+                options.nix_setup_action_ref.as_ref(),
+            );
+        }
         if lane == "rust" {
             push_nix_cargo_cache_steps(&mut workflow, platform, &runners.ci, options, lane);
         }
         push_nix_cargo_bin_path_step(&mut workflow);
-        push_extra_setup_steps(&mut workflow, &options.extra_setup);
+        if k8s.is_some() {
+            push_k8s_extra_setup_steps(&mut workflow, &options.extra_setup);
+        } else {
+            push_extra_setup_steps(&mut workflow, &options.extra_setup);
+        }
         match lane {
             "evaluation" => workflow.push_str(EVALUATION_STEP),
             "realization" => workflow.push_str(REALIZATION_STEP),
@@ -124,6 +179,9 @@ pub(super) fn render(
                 );
                 push_sccache_stats_step(&mut workflow, platform, Runtime::Nix);
             }
+        }
+        if k8s.is_some() {
+            push_quarantined_nar_output_step(&mut workflow, lane, false);
         }
         trim_trailing_blank_lines(&mut workflow);
         workflow.push_str("\n\n");

@@ -762,6 +762,45 @@ impl NixSetupActionRef {
     }
 }
 
+/// Versioned logical runner profile for GitHub Actions + Nix CI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunnerProfile {
+    CanixK8sV1,
+}
+
+impl RunnerProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CanixK8sV1 => "canix-k8s-v1",
+        }
+    }
+}
+
+/// Workflow fan-out consolidation mode for `[ci].runner_profile = "canix-k8s-v1"`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum K8sConsolidation {
+    /// Phase 1 cutover: preserve exact filenames, displayed job names, and
+    /// matrix dimensions while migrating runner placement.
+    #[default]
+    PlacementOnly,
+    /// Phase 2 fan-out collapse: 1 Linux Rust qualification job + bounded
+    /// Nix groups (`max_parallel = 1`) with formal gate-equivalence proof.
+    Consolidated,
+}
+
+impl K8sConsolidation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlacementOnly => "placement-only",
+            Self::Consolidated => "consolidated",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[expect(
@@ -787,6 +826,19 @@ pub struct CiConfig {
     pub nix_system_runners: BTreeMap<String, String>,
     #[serde(default)]
     pub windows_runner: Option<String>,
+    /// Opt-in versioned logical runner profile (`"canix-k8s-v1"`), valid
+    /// strictly for GitHub Actions + Nix.
+    #[serde(default)]
+    pub runner_profile: Option<RunnerProfile>,
+    /// Phase 1 (`"placement-only"`) vs Phase 2 (`"consolidated"`) K8s
+    /// workflow consolidation mode; defaults to `"placement-only"`.
+    #[serde(default)]
+    pub k8s_consolidation: Option<K8sConsolidation>,
+    /// Allow untrusted PR/fork/non-protected CPU jobs without secrets to route
+    /// to the disposable tainted `canix-k8s-public-v1` pool when
+    /// `vars.CANIX_K8S_PUBLIC_V1_ENABLED == 'true'`. Default false.
+    #[serde(default)]
+    pub allow_public_k8s_pool: bool,
     #[serde(default)]
     pub workspace: bool,
     /// Project-owned command that replaces Simit's generic Cargo lane.
@@ -1001,7 +1053,26 @@ impl CiConfig {
                 "[ci.nix_build] options require GitHub Actions (effective GitHub Actions backend)"
             );
         }
+        if self.runner_profile.is_some()
+            && (provider != CiProvider::Actions || platform != Platform::Github)
+        {
+            bail!("[ci].runner_profile requires GitHub Actions with runtime = \"nix\"");
+        }
         Ok(())
+    }
+
+    pub fn effective_k8s_consolidation(&self) -> K8sConsolidation {
+        self.k8s_consolidation.unwrap_or_default()
+    }
+
+    pub fn k8s_profile_context(&self) -> Option<crate::render::ci::k8s_profile::K8sProfileContext> {
+        self.runner_profile.map(|profile| {
+            crate::render::ci::k8s_profile::K8sProfileContext::new(
+                profile,
+                self.effective_k8s_consolidation(),
+                self.allow_public_k8s_pool,
+            )
+        })
     }
 
     pub(crate) fn validate_required_gate_artifacts_backend(
@@ -1104,6 +1175,15 @@ pub struct NixBuildConfig {
     /// Native runner for each system-qualified exact installable; no cross product.
     pub system_runners: BTreeMap<String, String>,
     pub kvm: bool,
+    /// Exact NixOS VM test installables requiring `canix-k8s-kvm-v1` / KVM
+    /// capability in addition to automatic `nixosTests.*` / `nixos-tests/*` classification.
+    pub kvm_installables: Vec<String>,
+    /// Exact Nix OCI image installables (`pkgs.dockerTools`) qualified via
+    /// daemonless archive realization + `skopeo` digest inspection.
+    pub oci_installables: Vec<String>,
+    /// Optional target OCI registry prefix (e.g. `ghcr.io/caniko`) for
+    /// protected-event daemonless `skopeo copy` publishing.
+    pub oci_publish_registry: Option<String>,
     /// Retain exact source/installable metadata and Nix's JSON output map.
     pub capture_results: bool,
     pub artifact_retention_days: Option<u64>,
@@ -1304,7 +1384,7 @@ impl NixBuildConfig {
         let system = parts.next().ok_or_else(invalid)?;
         let name = parts.next();
         let valid_output = match output {
-            "checks" | "packages" | "legacyPackages" | "devShells" => {
+            "checks" | "packages" | "legacyPackages" | "devShells" | "nixosTests" => {
                 name.is_some_and(|name| !name.is_empty())
             }
             "formatter" | "defaultPackage" | "devShell" => name.is_none(),
@@ -3697,6 +3777,7 @@ impl ProjectConfig {
         validate_runner_label_opt("[ci].runner", self.ci.runner.as_deref())?;
         validate_runner_label_opt("[ci].windows_runner", self.ci.windows_runner.as_deref())?;
         validate_nix_system_runners(&self.ci)?;
+        validate_runner_profile(&self.ci)?;
         if let Some(token_secret) = self
             .release
             .attic
@@ -6165,6 +6246,94 @@ fn validate_nix_build_config(config: &ProjectConfig) -> Result<()> {
             );
         }
     }
+    for (name, values) in [
+        ("kvm_installables", &options.kvm_installables),
+        ("oci_installables", &options.oci_installables),
+    ] {
+        validate_nonempty_strings(
+            &format!("simit project config: [ci.nix_build].{name}"),
+            values,
+        )?;
+        for member in values {
+            if !ci.nix_builds.contains(member) {
+                bail!(
+                    "simit project config: [ci.nix_build].{name} entry {member:?} must be declared in [ci].nix_builds"
+                );
+            }
+        }
+    }
+    if let Some(registry) = &options.oci_publish_registry {
+        let trimmed = registry.trim();
+        if trimmed.is_empty()
+            || trimmed != registry
+            || registry.contains(['\n', '\r', ' ', '\t'])
+            || registry.contains("://")
+            || registry.contains("${{")
+        {
+            bail!(
+                "simit project config: [ci.nix_build].oci_publish_registry must be a bare registry/namespace prefix without scheme, whitespace, or Actions expressions"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_runner_profile(ci: &CiConfig) -> Result<()> {
+    if ci.runner_profile.is_none() {
+        if ci.k8s_consolidation.is_some() {
+            bail!(
+                "simit project config: [ci].k8s_consolidation requires [ci].runner_profile = \"canix-k8s-v1\""
+            );
+        }
+        if ci.allow_public_k8s_pool {
+            bail!(
+                "simit project config: [ci].allow_public_k8s_pool requires [ci].runner_profile = \"canix-k8s-v1\""
+            );
+        }
+        return Ok(());
+    }
+
+    if ci
+        .platform
+        .is_some_and(|platform| platform != Platform::Github)
+        || ci
+            .provider
+            .is_some_and(|provider| provider != CiProvider::Actions)
+        || ci.runtime.is_some_and(|runtime| runtime != Runtime::Nix)
+    {
+        bail!(
+            "simit project config: [ci].runner_profile = \"canix-k8s-v1\" requires GitHub Actions with runtime = \"nix\""
+        );
+    }
+    crate::render::ci::k8s_profile::validate_manual_runner_overrides(
+        ci.runner.as_deref(),
+        &ci.nix_system_runners,
+        &ci.nix_build.system_runners,
+    )?;
+    if ci.allow_public_k8s_pool {
+        let has_forbidden_secret = |name: &str| {
+            let upper = name.to_ascii_uppercase();
+            upper.contains("ATTIC") || upper.contains("GARAGE")
+        };
+        if ci
+            .required_secrets
+            .iter()
+            .chain(&ci.nix_build.required_secrets)
+            .any(|s| has_forbidden_secret(s))
+            || ci
+                .extra_env
+                .values()
+                .chain(ci.nix_build.extra_env.values())
+                .any(|v| {
+                    let upper = v.to_ascii_uppercase();
+                    upper.contains("SECRETS.ATTIC") || upper.contains("SECRETS.GARAGE")
+                })
+        {
+            bail!(
+                "simit project config: [ci].allow_public_k8s_pool cannot expose Attic or Garage write tokens in qualification workflows"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -6209,6 +6378,13 @@ fn set_nix_build_table(table: &mut Table, options: &NixBuildConfig) -> Result<()
         build["groups"] = Item::Table(groups);
     }
     set_bool(&mut build, "kvm", options.kvm);
+    set_string_array(&mut build, "kvm_installables", &options.kvm_installables);
+    set_string_array(&mut build, "oci_installables", &options.oci_installables);
+    set_optional_string(
+        &mut build,
+        "oci_publish_registry",
+        options.oci_publish_registry.as_deref(),
+    );
     set_bool(&mut build, "capture_results", options.capture_results);
     for (name, number) in [
         ("timeout_minutes", options.timeout_minutes),
@@ -6290,6 +6466,17 @@ fn set_ci_table(table: &mut Table, ci: &CiConfig) -> Result<()> {
     set_optional_string(table, "runner", ci.runner.as_deref());
     set_string_map(table, "nix_system_runners", &ci.nix_system_runners);
     set_optional_string(table, "windows_runner", ci.windows_runner.as_deref());
+    set_optional_string(
+        table,
+        "runner_profile",
+        ci.runner_profile.map(RunnerProfile::as_str),
+    );
+    set_optional_string(
+        table,
+        "k8s_consolidation",
+        ci.k8s_consolidation.map(K8sConsolidation::as_str),
+    );
+    set_bool(table, "allow_public_k8s_pool", ci.allow_public_k8s_pool);
     set_optional_string(table, "qualified_by", ci.qualified_by.as_deref());
     set_bool(table, "workspace", ci.workspace);
     set_optional_string(table, "check_command", ci.check_command.as_deref());

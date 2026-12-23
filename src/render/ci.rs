@@ -20,8 +20,10 @@ use crate::user_config::{ResolvedCiRunners, ResolvedRunner};
 
 use super::{cargo_tools::Tool, release_tools};
 
+pub mod consolidation;
 pub mod custody;
 mod independent_lanes;
+pub mod k8s_profile;
 use crate::config::GateRuntime;
 pub mod local;
 mod nix_dependencies;
@@ -207,6 +209,9 @@ pub(crate) fn publisher_bootstrap() -> String {
 pub struct CiOptions {
     pub tag_prefix: TagPrefix,
     pub nix_setup_action_ref: Option<NixSetupActionRef>,
+    pub runner_profile: Option<crate::config::RunnerProfile>,
+    pub k8s_consolidation: crate::config::K8sConsolidation,
+    pub allow_public_k8s_pool: bool,
     /// CI-only cache policy; publication uses the separate nix_* fields.
     pub ci_nix_substituters: Vec<String>,
     pub ci_nix_trusted_public_keys: Vec<String>,
@@ -288,6 +293,9 @@ impl Default for CiOptions {
         Self {
             tag_prefix: TagPrefix::default(),
             nix_setup_action_ref: None,
+            runner_profile: None,
+            k8s_consolidation: crate::config::K8sConsolidation::PlacementOnly,
+            allow_public_k8s_pool: false,
             ci_nix_substituters: Vec::new(),
             ci_nix_trusted_public_keys: Vec::new(),
             independent_lanes: false,
@@ -350,6 +358,16 @@ impl Default for CiOptions {
 }
 
 impl CiOptions {
+    pub fn k8s_profile_context(&self) -> Option<k8s_profile::K8sProfileContext> {
+        self.runner_profile.map(|profile| {
+            k8s_profile::K8sProfileContext::new(
+                profile,
+                self.k8s_consolidation,
+                self.allow_public_k8s_pool,
+            )
+        })
+    }
+
     pub(crate) fn flake_check_command(&self) -> Option<&'static str> {
         if !self.repository_checks || !self.nix_flake_check {
             None
@@ -479,11 +497,76 @@ pub fn primary_files(request: FilesRequest<'_>) -> Result<Vec<GeneratedFile>> {
     files_for_scope(request, true)
 }
 
+/// Render only non-qualification publication/release workflows (`publish-crate`,
+/// trusted publisher, `release-artifacts`), preserving byte-identical output
+/// independent of `[ci].runner_profile` or `[ci].k8s_consolidation`.
+pub fn non_qualification_files(request: FilesRequest<'_>) -> Result<Vec<GeneratedFile>> {
+    if request.provider == CiProvider::Crow {
+        return Ok(Vec::new());
+    }
+    let FilesRequest {
+        provider: _,
+        platform,
+        crow: _,
+        runtime,
+        package,
+        file_suffix,
+        self_check: _,
+        runners,
+        mut options,
+        step_runners: _,
+    } = request;
+    // Release/publish workflows remain on their separate hosted/trusted paths
+    // and are never altered by qualification runner profiles.
+    options.runner_profile = None;
+    options.k8s_consolidation = crate::config::K8sConsolidation::PlacementOnly;
+    options.allow_public_k8s_pool = false;
+    options.repository_checks = true;
+
+    let dir = PathBuf::from(platform.workflow_dir());
+    let publish_name = workflow_file_name("publish-crate", file_suffix);
+    let artifacts_name = workflow_file_name("release-artifacts", file_suffix);
+    let mut files = Vec::new();
+    if options.publish_crates && package.is_publishable() {
+        let content = publish_workflow(platform, runtime, package, &runners.release, &options)?;
+        if platform == Platform::Github {
+            trusted_publisher::validate_credential_free_source(&content, &options)?;
+        }
+        files.push(GeneratedFile {
+            relative_path: dir.join(publish_name),
+            content,
+        });
+        if platform == Platform::Github {
+            files.push(trusted_publisher::publisher_file(
+                &dir.join(workflow_file_name("publish-crate", file_suffix)),
+                runtime,
+                &options,
+                &[(package.name.clone(), vec![])],
+                false,
+            ));
+        }
+    }
+    if options.with_artifacts {
+        files.push(GeneratedFile {
+            relative_path: dir.join(artifacts_name),
+            content: artifacts_workflow(platform, runtime, package, runners, &options),
+        });
+    }
+    Ok(files)
+}
+
 fn files_for_scope(request: FilesRequest<'_>, primary_only: bool) -> Result<Vec<GeneratedFile>> {
     if request.options.separate_events
         && (request.platform != Platform::Github || request.provider != CiProvider::Actions)
     {
         bail!("[ci].separate_events requires GitHub Actions Rust CI");
+    }
+    if request.options.runner_profile.is_some()
+        && (request.platform != Platform::Github
+            || request.provider != CiProvider::Actions
+            || request.runtime != Runtime::Nix)
+    {
+        bail!("[ci].runner_profile requires GitHub Actions with runtime = \"nix\"");
     }
     if request.options.independent_lanes
         && (request.platform != Platform::Github
@@ -553,22 +636,32 @@ fn files_for_scope(request: FilesRequest<'_>, primary_only: bool) -> Result<Vec<
     {
         Vec::new()
     } else {
+        let content = ci_workflow(
+            platform,
+            runtime,
+            package,
+            self_check,
+            runners,
+            &options,
+            step_runners,
+        );
+        if let Some(k8s) = options.k8s_profile_context() {
+            k8s_profile::validate_qualification_workflow_security(
+                &content,
+                k8s.allow_public_k8s_pool,
+            )?;
+        }
         vec![GeneratedFile {
             relative_path: dir.join(ci_name),
-            content: ci_workflow(
-                platform,
-                runtime,
-                package,
-                self_check,
-                runners,
-                &options,
-                step_runners,
-            ),
+            content,
         }]
     };
 
     // Each release independently establishes its publication preconditions.
     options.repository_checks = true;
+    options.runner_profile = None;
+    options.k8s_consolidation = crate::config::K8sConsolidation::PlacementOnly;
+    options.allow_public_k8s_pool = false;
 
     if !primary_only && options.publish_crates && package.is_publishable() {
         let content = publish_workflow(platform, runtime, package, &runners.release, &options)?;
@@ -1119,9 +1212,13 @@ pub fn python_ci_file(
         );
     }
 
+    let content = python_ci_workflow(platform, runner, options, check_outputs, components);
+    if let Some(k8s) = options.k8s_profile_context() {
+        k8s_profile::validate_qualification_workflow_security(&content, k8s.allow_public_k8s_pool)?;
+    }
     Ok(GeneratedFile {
         relative_path: PathBuf::from(platform.workflow_dir()).join("ci.yaml"),
-        content: python_ci_workflow(platform, runner, options, check_outputs, components),
+        content,
     })
 }
 
@@ -1168,8 +1265,37 @@ pub(crate) fn nix_flake_ci_file_with_events(
     push_branches: &[String],
     nix_setup: Option<&NixSetupActionRef>,
 ) -> Result<GeneratedFile> {
+    nix_flake_ci_file_with_k8s_profile(
+        platform,
+        runner,
+        system_runners,
+        artifacts,
+        components,
+        push_branches,
+        nix_setup,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirror Nix flake CI inputs plus optional K8s runner profile context"
+)]
+pub(crate) fn nix_flake_ci_file_with_k8s_profile(
+    platform: Platform,
+    runner: &ResolvedRunner,
+    system_runners: &BTreeMap<String, String>,
+    artifacts: &ArtifactsConfig,
+    components: &[CiComponent],
+    push_branches: &[String],
+    nix_setup: Option<&NixSetupActionRef>,
+    k8s: Option<k8s_profile::K8sProfileContext>,
+) -> Result<GeneratedFile> {
     if platform == Platform::Gitlab {
         bail!("GitLab flake CI uses .gitlab-ci.yml");
+    }
+    if k8s.is_some() && platform != Platform::Github {
+        bail!("[ci].runner_profile requires GitHub Actions with runtime = \"nix\"");
     }
     let mut workflow = String::new();
     push_generated_workflow_header(&mut workflow);
@@ -1178,9 +1304,15 @@ pub(crate) fn nix_flake_ci_file_with_events(
         push_ci_branches(&mut workflow, push_branches);
         workflow.push_str("    tags: [\"**\"]\n");
     }
-    workflow.push_str("  pull_request:\n\n");
+    if k8s.is_some() {
+        workflow.push_str("  pull_request:\n  workflow_dispatch:\n\n");
+    } else {
+        workflow.push_str("  pull_request:\n\n");
+    }
     push_github_read_permissions(&mut workflow, platform);
-    if platform == Platform::Github && !push_branches.is_empty() {
+    if k8s.is_some() {
+        k8s_profile::push_k8s_concurrency(&mut workflow);
+    } else if platform == Platform::Github && !push_branches.is_empty() {
         push_github_concurrency(&mut workflow);
     } else if platform == Platform::Github && !system_runners.is_empty() {
         push_independent_source_concurrency(&mut workflow);
@@ -1192,7 +1324,15 @@ pub(crate) fn nix_flake_ci_file_with_events(
     push_docs_gate_keys(&mut workflow, platform, &[]);
     if system_runners.is_empty() {
         workflow.push_str("    runs-on: ");
-        workflow.push_str(&runs_on(runner));
+        if let Some(k8s) = k8s {
+            workflow.push_str(&k8s_profile::cpu_runs_on_expr(
+                k8s_profile::hosted_ubuntu_fallback(runner),
+                k8s.allow_public_k8s_pool,
+                false,
+            ));
+        } else {
+            workflow.push_str(&runs_on(runner));
+        }
         workflow.push('\n');
     } else {
         if platform != Platform::Github {
@@ -1200,10 +1340,25 @@ pub(crate) fn nix_flake_ci_file_with_events(
         }
         workflow.push_str("    timeout-minutes: 60\n    strategy:\n      fail-fast: false\n      max-parallel: 2\n      matrix:\n        include:\n");
         for (system, runner) in system_runners {
+            let resolved_runner = if let Some(k8s) = k8s {
+                k8s_profile::system_leg_runs_on(
+                    system,
+                    runner,
+                    false,
+                    k8s.allow_public_k8s_pool,
+                    false,
+                )
+            } else {
+                runner.clone()
+            };
             workflow.push_str("          - system: ");
             workflow.push_str(system);
             workflow.push_str("\n            runner: ");
-            workflow.push_str(runner);
+            if resolved_runner.contains("${{") {
+                write!(workflow, "\"{}\"", yaml_double_quote(&resolved_runner)).expect("write");
+            } else {
+                workflow.push_str(&resolved_runner);
+            }
             workflow.push('\n');
         }
         workflow.push_str("    runs-on: ${{ matrix.runner }}\n");
@@ -1212,19 +1367,39 @@ pub(crate) fn nix_flake_ci_file_with_events(
         "    env:\n      NIX_CONFIG: \"experimental-features = nix-command flakes\"\n    steps:\n",
     );
     if system_runners.is_empty() {
-        push_checkout_step(&mut workflow, platform, runner);
+        if k8s.is_some() {
+            k8s_profile::push_k8s_checkout_step(
+                &mut workflow,
+                github_action_version(Some(runner), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
+            );
+        } else {
+            push_checkout_step(&mut workflow, platform, runner);
+        }
     } else {
         let version =
             github_matrix_action_version(system_runners, CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION);
-        push_checkout_step_with_version(&mut workflow, platform, version);
+        if k8s.is_some() {
+            k8s_profile::push_k8s_checkout_step(&mut workflow, version);
+        } else {
+            push_checkout_step_with_version(&mut workflow, platform, version);
+        }
     }
-    push_install_nix_step_with_cache(
-        &mut workflow,
-        platform,
-        &artifacts.substituters,
-        &artifacts.trusted_public_keys,
-        nix_setup,
-    );
+    if k8s.is_some() {
+        k8s_profile::push_k8s_nix_setup_steps(
+            &mut workflow,
+            &artifacts.substituters,
+            &artifacts.trusted_public_keys,
+            nix_setup,
+        );
+    } else {
+        push_install_nix_step_with_cache(
+            &mut workflow,
+            platform,
+            &artifacts.substituters,
+            &artifacts.trusted_public_keys,
+            nix_setup,
+        );
+    }
     let selected = |component| components.is_empty() || components.contains(&component);
     if components.is_empty() {
         if system_runners.is_empty() {
@@ -1260,6 +1435,14 @@ pub(crate) fn nix_flake_ci_file_with_events(
             workflow.push('\n');
         }
     }
+    if k8s.is_some() {
+        let suffix = if system_runners.is_empty() {
+            "flake-check"
+        } else {
+            "flake-check-${{ strategy.job-index }}"
+        };
+        k8s_profile::push_quarantined_nar_output_step(&mut workflow, suffix, false);
+    }
     push_docs_gate_job(
         &mut workflow,
         platform,
@@ -1270,6 +1453,12 @@ pub(crate) fn nix_flake_ci_file_with_events(
         },
         None,
     );
+    if let Some(k8s) = k8s {
+        k8s_profile::validate_qualification_workflow_security(
+            &workflow,
+            k8s.allow_public_k8s_pool,
+        )?;
+    }
     Ok(GeneratedFile {
         relative_path: PathBuf::from(platform.workflow_dir()).join("ci.yaml"),
         content: workflow,
@@ -1595,6 +1784,34 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
     options: &crate::config::NixBuildConfig,
     nix_setup: Option<&NixSetupActionRef>,
 ) -> Result<GeneratedFile> {
+    nix_build_matrix_file_with_k8s_profile(
+        platform,
+        runner,
+        installables,
+        extra_setup,
+        substituters,
+        trusted_public_keys,
+        options,
+        nix_setup,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirror the public matrix inputs plus resolved Nix setup and K8s runner profile"
+)]
+pub(crate) fn nix_build_matrix_file_with_k8s_profile(
+    platform: Platform,
+    runner: &ResolvedRunner,
+    installables: &[String],
+    extra_setup: &[String],
+    substituters: &[String],
+    trusted_public_keys: &[String],
+    options: &crate::config::NixBuildConfig,
+    nix_setup: Option<&NixSetupActionRef>,
+    k8s: Option<k8s_profile::K8sProfileContext>,
+) -> Result<GeneratedFile> {
     if platform == Platform::Gitlab {
         bail!("GitLab Nix installable matrices are not supported");
     }
@@ -1604,13 +1821,31 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
     if platform != Platform::Github && *options != crate::config::NixBuildConfig::default() {
         bail!("[ci.nix_build] options require GitHub Actions");
     }
+    if k8s.is_some() && platform != Platform::Github {
+        bail!("[ci].runner_profile requires GitHub Actions with runtime = \"nix\"");
+    }
     options.validate_push_tags()?;
     options.validate_runtime_inputs()?;
     options.validate_system_runners(installables)?;
+    if let Some(k8s) = k8s
+        && k8s.consolidation == crate::config::K8sConsolidation::Consolidated
+    {
+        let consolidated = consolidation::plan_consolidated_nix_groups(installables, options)?;
+        return nix_groups::render_with_k8s(
+            runner,
+            installables,
+            extra_setup,
+            substituters,
+            trusted_public_keys,
+            &consolidated,
+            nix_setup,
+            Some(k8s),
+        );
+    }
     let native_runners = !options.system_runners.is_empty();
     options.validate_groups(installables)?;
     if !options.groups.is_empty() {
-        return nix_groups::render(
+        return nix_groups::render_with_k8s(
             runner,
             installables,
             extra_setup,
@@ -1618,9 +1853,9 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
             trusted_public_keys,
             options,
             nix_setup,
+            k8s,
         );
     }
-
     let mut workflow = String::new();
     push_generated_workflow_header(&mut workflow);
     push_required_secrets_header(&mut workflow, &options.required_secrets);
@@ -1644,7 +1879,9 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
     if platform == Platform::Github {
         workflow.push_str("permissions:\n  contents: read\n\n");
     }
-    if platform == Platform::Github
+    if k8s.is_some() {
+        k8s_profile::push_k8s_concurrency(&mut workflow);
+    } else if platform == Platform::Github
         && (options.separate_events || !options.push_branches.is_empty())
     {
         push_github_concurrency(&mut workflow);
@@ -1653,11 +1890,43 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
     } else {
         push_platform_concurrency(&mut workflow, platform);
     }
+    let any_classified_kvm = installables
+        .iter()
+        .any(|inst| k8s_profile::is_kvm_installable(inst, &options.kvm_installables));
+    let row_is_kvm = |inst: &str| -> bool {
+        k8s_profile::is_kvm_installable(inst, &options.kvm_installables)
+            || (options.kvm && !any_classified_kvm)
+    };
+    let k8s_mixed_tiers = k8s.is_some() && {
+        let has_kvm = installables.iter().any(|i| row_is_kvm(i));
+        let has_cpu = installables.iter().any(|i| !row_is_kvm(i));
+        has_kvm && has_cpu
+    };
+    let k8s_all_kvm =
+        k8s.is_some() && !installables.is_empty() && installables.iter().all(|i| row_is_kvm(i));
+    let env_pairs: Vec<(String, String)> = options
+        .extra_env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let job_has_secrets =
+        !options.required_secrets.is_empty() || k8s_profile::env_references_secrets(&env_pairs);
     workflow.push_str("jobs:\n  build:\n");
     push_docs_gate_keys(&mut workflow, platform, &[]);
     workflow.push_str("    runs-on: ");
-    if native_runners {
+    if native_runners || k8s_mixed_tiers {
         workflow.push_str("${{ matrix.runner }}\n    name: build (${{ matrix.installable }})");
+    } else if let Some(k8s) = k8s {
+        let fallback = k8s_profile::hosted_ubuntu_fallback(runner);
+        if k8s_all_kvm {
+            workflow.push_str(&k8s_profile::kvm_runs_on_expr(fallback));
+        } else {
+            workflow.push_str(&k8s_profile::cpu_runs_on_expr(
+                fallback,
+                k8s.allow_public_k8s_pool,
+                job_has_secrets,
+            ));
+        }
     } else {
         workflow.push_str(&runs_on(runner));
     }
@@ -1675,14 +1944,48 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
         workflow.push_str("        include:\n");
         for installable in installables {
             let system = options.installable_system(installable)?;
-            let runner = &options.system_runners[system];
+            let is_kvm = system == "x86_64-linux" && row_is_kvm(installable);
+            let row_runner = if let Some(k8s) = k8s {
+                k8s_profile::system_leg_runs_on(
+                    system,
+                    &options.system_runners[system],
+                    is_kvm,
+                    k8s.allow_public_k8s_pool,
+                    job_has_secrets,
+                )
+            } else {
+                options.system_runners[system].clone()
+            };
             write!(
                 workflow,
                 "          - installable: \"{}\"\n            system: \"{}\"\n            runner: \"{}\"\n",
                 yaml_double_quote(installable),
                 yaml_double_quote(system),
-                yaml_double_quote(runner)
-            ).expect("write");
+                yaml_double_quote(&row_runner)
+            )
+            .expect("write");
+            if k8s.is_some() && (options.kvm || any_classified_kvm) {
+                writeln!(workflow, "            kvm: \"{is_kvm}\"").expect("write");
+            }
+        }
+    } else if k8s_mixed_tiers {
+        let k8s = k8s.expect("k8s_mixed_tiers implies Some(k8s)");
+        let fallback = k8s_profile::hosted_ubuntu_fallback(runner);
+        workflow.push_str("        include:\n");
+        for installable in installables {
+            let is_kvm = row_is_kvm(installable);
+            let row_runner = if is_kvm {
+                k8s_profile::kvm_runs_on_expr(fallback)
+            } else {
+                k8s_profile::cpu_runs_on_expr(fallback, k8s.allow_public_k8s_pool, job_has_secrets)
+            };
+            write!(
+                workflow,
+                "          - installable: \"{}\"\n            runner: \"{}\"\n            kvm: \"{is_kvm}\"\n",
+                yaml_double_quote(installable),
+                yaml_double_quote(&row_runner)
+            )
+            .expect("write");
         }
     } else {
         workflow.push_str("        installable:\n");
@@ -1705,25 +2008,49 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
     if options.capture_results {
         push_source_head_checkout_with_version(&mut workflow, checkout_version);
         workflow.push_str("      - name: Prepare Nix build evidence\n        env:\n          INSTALLABLE: ${{ matrix.installable }}\n        run: |\n          SIMIT_NIX_BUILD_RESULTS=\"$RUNNER_TEMP/simit-nix-build-${{ strategy.job-index }}\"\n          printf '%s\\n' \"SIMIT_NIX_BUILD_RESULTS=$SIMIT_NIX_BUILD_RESULTS\" >> \"$GITHUB_ENV\"\n          mkdir -p \"$SIMIT_NIX_BUILD_RESULTS\"\n          git rev-parse HEAD > \"$SIMIT_NIX_BUILD_RESULTS/revision\"\n          printf '%s\\n' \"$INSTALLABLE\" > \"$SIMIT_NIX_BUILD_RESULTS/installable\"\n");
+    } else if k8s.is_some() {
+        k8s_profile::push_k8s_checkout_step(&mut workflow, checkout_version);
     } else {
         push_checkout_step_with_version(&mut workflow, platform, checkout_version);
     }
-    push_install_nix_step_with_cache(
-        &mut workflow,
-        platform,
-        substituters,
-        trusted_public_keys,
-        nix_setup,
-    );
+    if k8s.is_some() {
+        k8s_profile::push_k8s_nix_setup_steps(
+            &mut workflow,
+            substituters,
+            trusted_public_keys,
+            nix_setup,
+        );
+    } else {
+        push_install_nix_step_with_cache(
+            &mut workflow,
+            platform,
+            substituters,
+            trusted_public_keys,
+            nix_setup,
+        );
+    }
     push_required_env_step(&mut workflow, &options.required_secrets);
     if native_runners {
         push_native_nix_runner_step(&mut workflow);
     }
-    if options.kvm {
-        push_hosted_kvm_step(&mut workflow, native_runners);
+    if options.kvm || (k8s.is_some() && any_classified_kvm) {
+        if k8s.is_some() {
+            k8s_profile::push_k8s_kvm_steps(
+                &mut workflow,
+                native_runners,
+                k8s_mixed_tiers || (native_runners && (options.kvm || any_classified_kvm)),
+            );
+        } else {
+            push_hosted_kvm_step(&mut workflow, native_runners);
+        }
     }
-    push_extra_setup_steps(&mut workflow, extra_setup);
-    push_extra_setup_steps(&mut workflow, &options.extra_setup);
+    if k8s.is_some() {
+        consolidation::push_k8s_extra_setup_steps(&mut workflow, extra_setup);
+        consolidation::push_k8s_extra_setup_steps(&mut workflow, &options.extra_setup);
+    } else {
+        push_extra_setup_steps(&mut workflow, extra_setup);
+        push_extra_setup_steps(&mut workflow, &options.extra_setup);
+    }
     push_required_env_step(&mut workflow, &options.required_env);
     workflow.push_str("      - name: Build ${{ matrix.installable }}\n");
     workflow.push_str("        env:\n          INSTALLABLE: ${{ matrix.installable }}\n");
@@ -1791,8 +2118,32 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
         for path in &options.artifact_paths {
             writeln!(workflow, "            {path}").expect("write");
         }
+    } else if k8s.is_some() {
+        write!(
+            workflow,
+            "        shell: bash\n        run: |\n          set -euo pipefail\n          out_paths=\"$({command} --print-out-paths \"$INSTALLABLE\")\"\n          printf '%s\\n' \"$out_paths\"\n          if [ -n \"${{CANIX_K8S_NAR_OUTPUT_LIST:-}}\" ] && [ \"${{CANIX_K8S_NIX_SANDBOX:-false}}\" = \"true\" ]; then\n            printf '%s\\n' \"$out_paths\" >> \"$CANIX_K8S_NAR_OUTPUT_LIST\"\n          fi\n"
+        )
+        .expect("write");
     } else {
         writeln!(workflow, "        run: {command} \"$INSTALLABLE\"").expect("write");
+    }
+    if k8s.is_some() {
+        let oci_installables: Vec<String> = installables
+            .iter()
+            .filter(|inst| k8s_profile::is_oci_installable(inst, &options.oci_installables))
+            .cloned()
+            .collect();
+        k8s_profile::push_daemonless_oci_steps(
+            &mut workflow,
+            &oci_installables,
+            options.oci_publish_registry.as_deref(),
+            true,
+        );
+        k8s_profile::push_quarantined_nar_output_step(
+            &mut workflow,
+            "nix-build-${{ strategy.job-index }}",
+            options.capture_results,
+        );
     }
 
     push_docs_gate_job(
@@ -1801,6 +2152,12 @@ pub(crate) fn nix_build_matrix_file_with_nix_setup(
         nix_build_action_version(runner, options, CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
         None,
     );
+    if let Some(k8s) = k8s {
+        k8s_profile::validate_qualification_workflow_security(
+            &workflow,
+            k8s.allow_public_k8s_pool,
+        )?;
+    }
     Ok(GeneratedFile {
         relative_path: PathBuf::from(platform.workflow_dir()).join("nix-builds.yaml"),
         content: workflow,
@@ -2860,21 +3217,39 @@ fn python_ci_workflow(
     push_generated_workflow_header(&mut workflow);
     push_required_secrets_header(&mut workflow, &options.required_secrets);
     workflow.push_str("name: CI\n\n");
+    let k8s = options.k8s_profile_context();
     workflow.push_str("on:\n");
     workflow.push_str("  push:\n");
     push_ci_branches(&mut workflow, &options.push_branches);
     workflow.push_str("    tags-ignore: [\"**\"]\n");
     if platform != Platform::Forgejo {
         workflow.push_str("  pull_request:\n");
+        if k8s.is_some() {
+            workflow.push_str("  workflow_dispatch:\n");
+        }
     }
     workflow.push('\n');
     push_github_read_permissions(&mut workflow, platform);
-    push_provider_concurrency(&mut workflow, platform);
+    if k8s.is_some() {
+        k8s_profile::push_k8s_concurrency(&mut workflow);
+    } else {
+        push_provider_concurrency(&mut workflow, platform);
+    }
     workflow.push_str("jobs:\n");
     workflow.push_str("  test:\n");
     push_docs_gate_keys(&mut workflow, platform, &[]);
     workflow.push_str("    runs-on: ");
-    workflow.push_str(&runs_on(runner));
+    if let Some(k8s) = k8s {
+        let has_secrets = !options.required_secrets.is_empty()
+            || k8s_profile::env_references_secrets(&options.extra_env);
+        workflow.push_str(&k8s_profile::cpu_runs_on_expr(
+            k8s_profile::hosted_ubuntu_fallback(runner),
+            k8s.allow_public_k8s_pool,
+            has_secrets,
+        ));
+    } else {
+        workflow.push_str(&runs_on(runner));
+    }
     workflow.push('\n');
     push_job_env(
         &mut workflow,
@@ -2884,16 +3259,33 @@ fn python_ci_workflow(
         false,
     );
     workflow.push_str("    steps:\n");
-    push_checkout_step(&mut workflow, platform, runner);
+    if k8s.is_some() {
+        k8s_profile::push_k8s_checkout_step(
+            &mut workflow,
+            github_action_version(Some(runner), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
+        );
+    } else {
+        push_checkout_step(&mut workflow, platform, runner);
+    }
     push_required_env_step(&mut workflow, &options.required_env);
-    push_install_nix_step_with_cache(
-        &mut workflow,
-        platform,
-        &options.ci_nix_substituters,
-        &options.ci_nix_trusted_public_keys,
-        options.nix_setup_action_ref.as_ref(),
-    );
-    push_extra_setup_steps(&mut workflow, &options.extra_setup);
+    if k8s.is_some() {
+        k8s_profile::push_k8s_nix_setup_steps(
+            &mut workflow,
+            &options.ci_nix_substituters,
+            &options.ci_nix_trusted_public_keys,
+            options.nix_setup_action_ref.as_ref(),
+        );
+        consolidation::push_k8s_extra_setup_steps(&mut workflow, &options.extra_setup);
+    } else {
+        push_install_nix_step_with_cache(
+            &mut workflow,
+            platform,
+            &options.ci_nix_substituters,
+            &options.ci_nix_trusted_public_keys,
+            options.nix_setup_action_ref.as_ref(),
+        );
+        push_extra_setup_steps(&mut workflow, &options.extra_setup);
+    }
     if selected(CiComponent::FlakeWiring) {
         workflow.push_str("      - name: Check generated flake wiring\n");
         write!(workflow, "        run: {}\n\n", super::flake_wiring_check()).expect("write");
@@ -2923,6 +3315,9 @@ fn python_ci_workflow(
         workflow.push_str("\n\n");
     }
 
+    if k8s.is_some() {
+        k8s_profile::push_quarantined_nar_output_step(&mut workflow, "python-ci", false);
+    }
     trim_trailing_blank_lines(&mut workflow);
     push_docs_gate_job(
         &mut workflow,
@@ -3135,41 +3530,101 @@ fn ci_workflow_single_job(
     push_generated_workflow_header(&mut workflow);
     push_required_secrets_header(&mut workflow, &options.required_secrets);
     push_ci_workflow_name(&mut workflow, package, options);
+    let k8s = options.k8s_profile_context();
     workflow.push_str("on:\n");
     workflow.push_str("  push:\n");
     push_ci_branches(&mut workflow, &options.push_branches);
     workflow.push_str("    tags-ignore: [\"**\"]\n");
     if !(platform == Platform::Forgejo && runtime == Runtime::Nix) {
         workflow.push_str("  pull_request:\n");
+        if k8s.is_some() {
+            workflow.push_str("  workflow_dispatch:\n");
+        }
     }
     workflow.push('\n');
     push_github_read_permissions(&mut workflow, platform);
-    push_rust_ci_concurrency(&mut workflow, platform, options);
+    if k8s.is_some() {
+        k8s_profile::push_k8s_concurrency(&mut workflow);
+    } else {
+        push_rust_ci_concurrency(&mut workflow, platform, options);
+    }
     workflow.push_str("jobs:\n");
     workflow.push_str("  test:\n");
     push_member_job_name(&mut workflow, package, options, "test");
     push_docs_gate_keys(&mut workflow, platform, &[]);
     workflow.push_str("    runs-on: ");
-    workflow.push_str(&runs_on(&runners.ci));
+    if let Some(k8s) = k8s {
+        let has_secrets = !options.required_secrets.is_empty()
+            || k8s_profile::env_references_secrets(&options.extra_env);
+        workflow.push_str(&k8s_profile::cpu_runs_on_expr(
+            k8s_profile::hosted_ubuntu_fallback(&runners.ci),
+            k8s.allow_public_k8s_pool,
+            has_secrets,
+        ));
+    } else {
+        workflow.push_str(&runs_on(&runners.ci));
+    }
     workflow.push('\n');
     push_container(&mut workflow, platform, runtime, package);
-    push_job_env(&mut workflow, platform, runtime, &options.extra_env, true);
+    let mut hosted_jobs_clamp: Option<String> = None;
+    let filtered_env: Vec<(String, String)>;
+    let job_env = if k8s.is_some() {
+        filtered_env = options
+            .extra_env
+            .iter()
+            .filter_map(|(k, v)| {
+                if k8s_profile::is_hosted_cargo_jobs_clamp(k, v) {
+                    hosted_jobs_clamp = Some(v.clone());
+                    None
+                } else {
+                    Some((k.clone(), v.clone()))
+                }
+            })
+            .collect();
+        &filtered_env[..]
+    } else {
+        &options.extra_env[..]
+    };
+    push_job_env(&mut workflow, platform, runtime, job_env, true);
     workflow.push_str("    steps:\n");
-    push_checkout_step(&mut workflow, platform, &runners.ci);
+    if k8s.is_some() {
+        k8s_profile::push_k8s_checkout_step(
+            &mut workflow,
+            github_action_version(Some(&runners.ci), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
+        );
+    } else {
+        push_checkout_step(&mut workflow, platform, &runners.ci);
+    }
     push_required_env_step(&mut workflow, &options.required_env);
 
     match runtime {
         Runtime::Nix => {
-            push_install_nix_step_with_cache(
-                &mut workflow,
-                platform,
-                &options.ci_nix_substituters,
-                &options.ci_nix_trusted_public_keys,
-                options.nix_setup_action_ref.as_ref(),
-            );
+            if k8s.is_some() {
+                k8s_profile::push_k8s_nix_setup_steps(
+                    &mut workflow,
+                    &options.ci_nix_substituters,
+                    &options.ci_nix_trusted_public_keys,
+                    options.nix_setup_action_ref.as_ref(),
+                );
+                if let Some(jobs) = &hosted_jobs_clamp {
+                    k8s_profile::push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
+                }
+            } else {
+                push_install_nix_step_with_cache(
+                    &mut workflow,
+                    platform,
+                    &options.ci_nix_substituters,
+                    &options.ci_nix_trusted_public_keys,
+                    options.nix_setup_action_ref.as_ref(),
+                );
+            }
             push_nix_cargo_cache_steps(&mut workflow, platform, &runners.ci, options, "test");
             push_nix_cargo_bin_path_step(&mut workflow);
-            push_extra_setup_steps(&mut workflow, &options.extra_setup);
+            if k8s.is_some() {
+                consolidation::push_k8s_extra_setup_steps(&mut workflow, &options.extra_setup);
+            } else {
+                push_extra_setup_steps(&mut workflow, &options.extra_setup);
+            }
             let mut check_steps = String::new();
             if options.check_command.is_none() {
                 if options.repository_checks {
@@ -3241,6 +3696,14 @@ fn ci_workflow_single_job(
         }
     }
 
+    if k8s.is_some() {
+        let suffix = if options.package_scoped {
+            package.name.as_str()
+        } else {
+            "ci"
+        };
+        k8s_profile::push_quarantined_nar_output_step(&mut workflow, suffix, false);
+    }
     push_sccache_stats_step(&mut workflow, platform, runtime);
     push_required_gate_jobs(
         &mut workflow,
@@ -3818,8 +4281,26 @@ fn push_required_gate_jobs(
         if docs_gate {
             push_docs_gate_keys(workflow, platform, &[]);
         }
+        let mut gate_env: BTreeMap<String, String> = options.extra_env.iter().cloned().collect();
+        gate_env.extend(gate.env.clone());
+        let gate_env_vec: Vec<(String, String)> = gate_env.into_iter().collect();
+        let k8s = options.k8s_profile_context();
+        let gate_legacy_docker = k8s_profile::is_legacy_docker_command(&gate.run);
+        let gate_has_secrets =
+            gate.secret.is_some() || k8s_profile::env_references_secrets(&gate_env_vec);
         workflow.push_str("    runs-on: ");
-        workflow.push_str(&runs_on(&runners.ci));
+        if let Some(k8s) = k8s
+            && !gate_legacy_docker
+            && gate_runtime == GateRuntime::Nix
+        {
+            workflow.push_str(&k8s_profile::cpu_runs_on_expr(
+                k8s_profile::hosted_ubuntu_fallback(&runners.ci),
+                k8s.allow_public_k8s_pool,
+                gate_has_secrets,
+            ));
+        } else {
+            workflow.push_str(&runs_on(&runners.ci));
+        }
         workflow.push('\n');
         let job_timeout = gate.timeout_minutes + if gate.artifacts.is_some() { 15 } else { 0 };
         writeln!(workflow, "    timeout-minutes: {job_timeout}").expect("write");
@@ -3829,33 +4310,62 @@ fn push_required_gate_jobs(
         // secrets (CRATES_IO_API_TOKEN, minisign, etc.) must never appear here.
         // The project env comes first, as in the release gates, so a gate
         // passes CI under the same RUSTDOCFLAGS etc. that release enforces.
-        let mut gate_env: BTreeMap<String, String> = options.extra_env.iter().cloned().collect();
-        gate_env.extend(gate.env.clone());
         if gate.runtime == Some(GateRuntime::Cargo) {
             push_container(workflow, platform, Runtime::Cargo, package);
         }
-        push_gate_env(
-            workflow,
-            platform,
-            gate_runtime,
-            &gate_env.into_iter().collect::<Vec<_>>(),
-        );
+        let gate_k8s_nix = k8s.is_some() && !gate_legacy_docker && gate_runtime == GateRuntime::Nix;
+        let mut hosted_jobs_clamp: Option<String> = None;
+        let filtered_gate_env: Vec<(String, String)>;
+        let effective_gate_env = if gate_k8s_nix {
+            filtered_gate_env = gate_env_vec
+                .iter()
+                .filter_map(|(k, v)| {
+                    if k8s_profile::is_hosted_cargo_jobs_clamp(k, v) {
+                        hosted_jobs_clamp = Some(v.clone());
+                        None
+                    } else {
+                        Some((k.clone(), v.clone()))
+                    }
+                })
+                .collect();
+            &filtered_gate_env[..]
+        } else {
+            &gate_env_vec[..]
+        };
+        push_gate_env(workflow, platform, gate_runtime, effective_gate_env);
         workflow.push_str("    steps:\n");
         if options.independent_lanes {
             push_source_head_checkout(workflow, &runners.ci);
+        } else if k8s.is_some() {
+            k8s_profile::push_k8s_checkout_step(
+                workflow,
+                github_action_version(Some(&runners.ci), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
+            );
         } else {
             push_checkout_step(workflow, platform, &runners.ci);
         }
-        push_gate_setup(
-            workflow,
-            platform,
-            gate_runtime,
-            (
+        if gate_k8s_nix {
+            k8s_profile::push_k8s_nix_setup_steps(
+                workflow,
                 &options.ci_nix_substituters,
                 &options.ci_nix_trusted_public_keys,
-            ),
-            options.nix_setup_action_ref.as_ref(),
-        );
+                options.nix_setup_action_ref.as_ref(),
+            );
+            if let Some(jobs) = &hosted_jobs_clamp {
+                k8s_profile::push_hosted_cargo_jobs_clamp_step(workflow, jobs);
+            }
+        } else {
+            push_gate_setup(
+                workflow,
+                platform,
+                gate_runtime,
+                (
+                    &options.ci_nix_substituters,
+                    &options.ci_nix_trusted_public_keys,
+                ),
+                options.nix_setup_action_ref.as_ref(),
+            );
+        }
         workflow.push_str("      - name: Required gate ");
         workflow.push_str(&gate.id);
         workflow.push('\n');
@@ -3967,14 +4477,40 @@ pub(crate) fn target_smokes_file_with_nix_setup(
     smokes: &[crate::config::TargetSmoke],
     nix_setup: Option<&NixSetupActionRef>,
 ) -> Result<GeneratedFile> {
+    target_smokes_file_with_k8s_profile(
+        ci_runner,
+        push_branches,
+        nix_cache,
+        smokes,
+        nix_setup,
+        None,
+    )
+}
+
+pub(crate) fn target_smokes_file_with_k8s_profile(
+    ci_runner: &ResolvedRunner,
+    push_branches: &[String],
+    nix_cache: (&[String], &[String]),
+    smokes: &[crate::config::TargetSmoke],
+    nix_setup: Option<&NixSetupActionRef>,
+    k8s: Option<k8s_profile::K8sProfileContext>,
+) -> Result<GeneratedFile> {
     let platform = Platform::Github;
     let mut workflow = String::new();
     push_generated_workflow_header(&mut workflow);
     workflow.push_str("name: Target smokes\n\non:\n  push:\n");
     push_ci_branches(&mut workflow, push_branches);
-    workflow.push_str("    tags-ignore: [\"**\"]\n  pull_request:\n\n");
+    if k8s.is_some() {
+        workflow.push_str("    tags-ignore: [\"**\"]\n  pull_request:\n  workflow_dispatch:\n\n");
+    } else {
+        workflow.push_str("    tags-ignore: [\"**\"]\n  pull_request:\n\n");
+    }
     push_github_read_permissions(&mut workflow, platform);
-    push_github_concurrency(&mut workflow);
+    if k8s.is_some() {
+        k8s_profile::push_k8s_concurrency(&mut workflow);
+    } else {
+        push_github_concurrency(&mut workflow);
+    }
     workflow.push_str("jobs:\n");
     let mut first_smoke = true;
     for smoke in smokes {
@@ -3989,20 +4525,41 @@ pub(crate) fn target_smokes_file_with_nix_setup(
         writeln!(workflow, "  build-target-smoke-{id}:").expect("write");
         push_docs_gate_keys(&mut workflow, platform, &[]);
         workflow.push_str("    runs-on: ");
-        workflow.push_str(&runs_on(ci_runner));
+        if let Some(k8s) = k8s {
+            workflow.push_str(&k8s_profile::cpu_runs_on_expr(
+                k8s_profile::hosted_ubuntu_fallback(ci_runner),
+                k8s.allow_public_k8s_pool,
+                false,
+            ));
+        } else {
+            workflow.push_str(&runs_on(ci_runner));
+        }
         workflow.push_str("\n    timeout-minutes: 60\n");
         push_job_github_read_permissions(&mut workflow, platform);
         workflow.push_str("    steps:\n");
-        push_checkout_step(&mut workflow, platform, ci_runner);
-        push_install_nix_step_with_cache(
-            &mut workflow,
-            platform,
-            nix_cache.0,
-            nix_cache.1,
-            nix_setup,
-        );
+        if k8s.is_some() {
+            k8s_profile::push_k8s_checkout_step(
+                &mut workflow,
+                github_action_version(Some(ci_runner), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
+            );
+            k8s_profile::push_k8s_nix_setup_steps(
+                &mut workflow,
+                nix_cache.0,
+                nix_cache.1,
+                nix_setup,
+            );
+        } else {
+            push_checkout_step(&mut workflow, platform, ci_runner);
+            push_install_nix_step_with_cache(
+                &mut workflow,
+                platform,
+                nix_cache.0,
+                nix_cache.1,
+                nix_setup,
+            );
+        }
         write!(
-            workflow,
+            &mut workflow,
             "      - name: Build {}\n        run: |\n          set -euo pipefail\n          nix build {} --out-link result\n          mkdir {dir}\n          cp -rL result/. {dir}/\n          chmod -R u+w {dir}\n\n",
             smoke.id,
             shell_word(&smoke.nix_build)
@@ -4038,7 +4595,14 @@ pub(crate) fn target_smokes_file_with_nix_setup(
             workflow,
             "    env:\n      SIMIT_TARGET_SMOKE_DIR: ${{{{ github.workspace }}}}/{dir}\n    steps:\n"
         ).expect("write");
-        push_checkout_step(&mut workflow, platform, &target);
+        if k8s.is_some() {
+            k8s_profile::push_k8s_checkout_step(
+                &mut workflow,
+                github_action_version(Some(&target), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
+            );
+        } else {
+            push_checkout_step(&mut workflow, platform, &target);
+        }
         workflow.push_str("      - name: Download build output\n");
         push_action_uses(
             &mut workflow,
@@ -4092,6 +4656,12 @@ pub(crate) fn target_smokes_file_with_nix_setup(
         github_action_version(Some(ci_runner), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
         None,
     );
+    if let Some(k8s) = k8s {
+        k8s_profile::validate_qualification_workflow_security(
+            &workflow,
+            k8s.allow_public_k8s_pool,
+        )?;
+    }
     Ok(GeneratedFile {
         relative_path: PathBuf::from(Platform::Github.workflow_dir()).join("target-smokes.yaml"),
         content: workflow,

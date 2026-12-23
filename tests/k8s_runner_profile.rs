@@ -1,0 +1,1028 @@
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use camino::Utf8PathBuf;
+use simit::cargo::{Dependency, Package, Target};
+use simit::cli::{CiProvider, Platform, Runtime, WorkspaceStrategy};
+use simit::config::{
+    CrowCiConfig, K8sConsolidation, NixBuildConfig, ProjectConfig, RequiredGate, RunnerProfile,
+};
+use simit::registry::{self, FeatureStatus};
+use simit::render::ci::consolidation::{
+    DefaultFeaturesMode, GateCommandKind, WorkspaceAggregateDecision,
+    analyze_workspace_aggregate_eligibility, plan_consolidated_nix_groups,
+    plan_consolidated_rust_ci, render_consolidated_rust_workflow,
+};
+use simit::render::ci::k8s_profile::{
+    self, CANIX_K8S_CPU_V1, CANIX_K8S_KVM_V1, CANIX_K8S_PUBLIC_V1, CANIX_K8S_V1_CATALOG,
+    K8sProfileContext,
+};
+use simit::render::ci::{self, CiOptions, FilesRequest, OmCiMode, SelfCheckOptions};
+use simit::user_config::{ResolvedCiRunners, ResolvedRunner};
+use tempfile::TempDir;
+
+fn sample_package(
+    name: &str,
+    features: BTreeMap<String, Vec<String>>,
+    doctest: bool,
+    publishable: bool,
+    rust_version: Option<&str>,
+) -> Package {
+    Package {
+        id: format!("path+file:///workspace/crates/{name}#{name}@0.1.0"),
+        name: name.to_owned(),
+        version: "0.1.0".to_owned(),
+        edition: Some("2024".to_owned()),
+        authors: vec!["Test <test@example.com>".to_owned()],
+        license: Some("MIT".to_owned()),
+        description: Some(format!("Crate {name}")),
+        homepage: None,
+        rust_version: rust_version.map(str::to_owned),
+        publish: if publishable { None } else { Some(vec![]) },
+        features,
+        dependencies: Vec::new(),
+        targets: vec![Target {
+            doctest,
+            kind: vec!["lib".to_owned()],
+            required_features: Vec::new(),
+        }],
+        manifest_path: Utf8PathBuf::from(format!("/workspace/crates/{name}/Cargo.toml")),
+    }
+}
+
+fn default_runners(label: &str) -> ResolvedCiRunners {
+    let r = ResolvedRunner {
+        name: None,
+        labels: vec![label.to_owned()],
+    };
+    ResolvedCiRunners {
+        ci: r.clone(),
+        release: r,
+        windows: None,
+    }
+}
+
+fn disabled_self_check() -> SelfCheckOptions<'static> {
+    SelfCheckOptions {
+        enabled: false,
+        release: false,
+        runner_override: None,
+        windows_runner_override: None,
+        packages: &[],
+        workspace: false,
+    }
+}
+
+fn write_workspace_fixture(
+    root: &Path,
+    crate_count: usize,
+    simit_toml: &str,
+    with_features_on_even: bool,
+    with_doctests_on_first: bool,
+) {
+    fs::write(root.join("flake.nix"), "{ outputs = _: {}; }\n").expect("write flake.nix");
+    fs::write(root.join("simit.toml"), simit_toml).expect("write simit.toml");
+    let mut members = String::new();
+    for idx in 0..crate_count {
+        let name = format!("crate-{idx:02}");
+        writeln!(members, "  \"crates/{name}\",").expect("write member");
+        let crate_dir = root.join("crates").join(&name);
+        fs::create_dir_all(crate_dir.join("src")).expect("create crate dir");
+        let features = if with_features_on_even && idx % 2 == 0 {
+            "[features]\ndefault = [\"std\"]\nstd = []\nextra = []\n"
+        } else {
+            ""
+        };
+        let cargo_toml = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\ndescription = \"Fixture crate {name}\"\n{features}"
+        );
+        fs::write(crate_dir.join("Cargo.toml"), cargo_toml).expect("write member Cargo.toml");
+        let lib_rs = if with_doctests_on_first && idx == 0 {
+            "/// ```\n/// assert_eq!(1 + 1, 2);\n/// ```\npub fn answer() -> u32 { 42 }\n"
+        } else {
+            "pub fn answer() -> u32 { 42 }\n"
+        };
+        fs::write(crate_dir.join("src/lib.rs"), lib_rs).expect("write member lib.rs");
+    }
+    let root_cargo = format!("[workspace]\nresolver = \"3\"\nmembers = [\n{members}]\n");
+    fs::write(root.join("Cargo.toml"), root_cargo).expect("write root Cargo.toml");
+    fs::write(root.join("Cargo.lock"), "# minimal lock\nversion = 4\n").expect("write Cargo.lock");
+}
+
+#[test]
+fn static_runner_catalog_encodes_all_tiers_and_groups() {
+    const {
+        assert!(CANIX_K8S_V1_CATALOG.len() == 3);
+        assert!(CANIX_K8S_CPU_V1.trusted);
+        assert!(!CANIX_K8S_CPU_V1.requires_kvm);
+        assert!(CANIX_K8S_KVM_V1.trusted);
+        assert!(CANIX_K8S_KVM_V1.requires_kvm);
+        assert!(!CANIX_K8S_PUBLIC_V1.trusted);
+        assert!(!CANIX_K8S_PUBLIC_V1.requires_kvm);
+    }
+    assert_eq!(CANIX_K8S_CPU_V1.label, "canix-k8s-cpu-v1");
+    assert_eq!(CANIX_K8S_CPU_V1.runner_group, "canix-k8s-trusted");
+    assert_eq!(CANIX_K8S_CPU_V1.enable_var, "CANIX_K8S_CPU_V1_ENABLED");
+
+    assert_eq!(CANIX_K8S_KVM_V1.label, "canix-k8s-kvm-v1");
+    assert_eq!(CANIX_K8S_KVM_V1.runner_group, "canix-k8s-kvm");
+    assert_eq!(CANIX_K8S_KVM_V1.enable_var, "CANIX_K8S_KVM_V1_ENABLED");
+
+    assert_eq!(CANIX_K8S_PUBLIC_V1.label, "canix-k8s-public-v1");
+    assert_eq!(CANIX_K8S_PUBLIC_V1.runner_group, "canix-k8s-public");
+    assert_eq!(
+        CANIX_K8S_PUBLIC_V1.enable_var,
+        "CANIX_K8S_PUBLIC_V1_ENABLED"
+    );
+}
+
+#[test]
+fn config_validation_enforces_github_nix_and_rejects_conflicting_linux_overrides() {
+    // Rejects k8s_consolidation or allow_public_k8s_pool without runner_profile.
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("simit.toml"),
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nk8s_consolidation = \"consolidated\"\n",
+    )
+    .expect("write");
+    let err = ProjectConfig::load(dir.path()).unwrap_err();
+    assert!(
+        err.to_string().contains("runner_profile"),
+        "expected runner_profile error, got: {err:#}"
+    );
+
+    fs::write(
+        dir.path().join("simit.toml"),
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nallow_public_k8s_pool = true\n",
+    )
+    .expect("write");
+    assert!(ProjectConfig::load(dir.path()).is_err());
+
+    // Rejects non-GitHub / non-Actions / non-Nix backends.
+    for invalid in [
+        "[ci]\nplatform = \"forgejo\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\n",
+        "[ci]\nplatform = \"github\"\nprovider = \"crow\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\n",
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"cargo\"\nrunner_profile = \"canix-k8s-v1\"\n",
+    ] {
+        fs::write(dir.path().join("simit.toml"), invalid).expect("write");
+        assert!(
+            ProjectConfig::load(dir.path()).is_err(),
+            "expected backend rejection for:\n{invalid}"
+        );
+    }
+
+    // Rejects conflicting manual Linux overrides in migrated lanes.
+    for conflicting in [
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\nrunner = \"self-hosted\"\n",
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\nrunner = \"canix-k8s-cpu-v1\"\n",
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\nrunner = \"ubuntu-24.04-arm\"\n",
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\nrunner = \"ubuntu-24.04-large\"\n",
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\n[ci.nix_system_runners]\nx86_64-linux = \"self-hosted\"\n",
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\nnix_builds = [\".#checks.x86_64-linux.a\"]\n[ci.nix_build.system_runners]\nx86_64-linux = \"custom-linux\"\n",
+    ] {
+        fs::write(dir.path().join("simit.toml"), conflicting).expect("write");
+        let err = ProjectConfig::load(dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting") || err.to_string().contains("conflicts with"),
+            "expected conflict error for {conflicting}, got: {err:#}"
+        );
+    }
+
+    // Rejects Attic/Garage write token exposure when allow_public_k8s_pool = true.
+    fs::write(
+        dir.path().join("simit.toml"),
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\nallow_public_k8s_pool = true\nrequired_secrets = [\"ATTIC_TOKEN\"]\n",
+    )
+    .expect("write");
+    assert!(ProjectConfig::load(dir.path()).is_err());
+
+    // Accepts hosted Ubuntu fallback + native macOS / aarch64-linux legs.
+    fs::write(
+        dir.path().join("simit.toml"),
+        "[ci]\nplatform = \"github\"\nprovider = \"actions\"\nruntime = \"nix\"\nrunner_profile = \"canix-k8s-v1\"\nwindows_runner = \"windows-2022\"\nnix_builds = [\".#checks.x86_64-linux.a\", \".#checks.aarch64-darwin.a\", \".#checks.aarch64-linux.a\"]\n[ci.nix_build.system_runners]\nx86_64-linux = \"ubuntu-24.04\"\naarch64-darwin = \"macos-15\"\naarch64-linux = \"ubuntu-24.04-arm\"\n",
+    )
+    .expect("write");
+    let cfg = ProjectConfig::load(dir.path()).expect("valid config");
+    assert_eq!(cfg.ci.runner_profile, Some(RunnerProfile::CanixK8sV1));
+    assert_eq!(
+        cfg.ci.effective_k8s_consolidation(),
+        K8sConsolidation::PlacementOnly
+    );
+}
+
+#[test]
+fn unset_runner_profile_produces_byte_identical_yaml_and_registry() {
+    let dir = TempDir::new().expect("tempdir");
+    let simit_toml = r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner = "ubuntu-24.04"
+workspace = true
+publish_crates = true
+publish_strategy = "members"
+"#;
+    write_workspace_fixture(dir.path(), 3, simit_toml, true, true);
+
+    let out = common::simit()
+        .current_dir(dir.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .expect("run simit init ci");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let ci_00 = fs::read_to_string(dir.path().join(".github/workflows/ci-crate-00.yaml"))
+        .expect("read ci-crate-00.yaml");
+    assert!(ci_00.contains("runs-on: ubuntu-24.04\n"));
+    assert!(!ci_00.contains("canix-k8s-"));
+    assert!(!ci_00.contains("ARC image preflight"));
+    assert!(!ci_00.contains("runner.environment"));
+
+    // Expected-file registry + YAML syntax audit matches 100% with zero drift.
+    let audit = registry::audit_ci(dir.path()).expect("audit_ci");
+    assert_eq!(audit.status, FeatureStatus::Managed, "audit: {audit:#?}");
+    assert!(audit.changed_files.is_empty(), "changed: {audit:#?}");
+    assert!(audit.missing_files.is_empty(), "missing: {audit:#?}");
+    assert!(audit.extra_generated_files.is_empty(), "extra: {audit:#?}");
+    assert!(audit.findings.is_empty(), "findings: {audit:#?}");
+}
+
+#[test]
+fn placement_only_preserves_names_dual_path_preflight_and_zero_public_pool_by_default() {
+    let pkg = sample_package(
+        "alpha",
+        BTreeMap::from([("default".to_owned(), vec!["std".to_owned()])]),
+        true,
+        true,
+        None,
+    );
+    let runners = default_runners("ubuntu-24.04");
+    let base_options = CiOptions {
+        repository_checks: true,
+        package_scoped: true,
+        publish_crates: true,
+        extra_env: vec![
+            ("CARGO_BUILD_JOBS".to_owned(), "2".to_owned()),
+            ("RUSTDOCFLAGS".to_owned(), "-D warnings".to_owned()),
+        ],
+        extra_setup: vec![
+            "git submodule update --init vendor/a".to_owned(),
+            "sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache"
+                .to_owned(),
+        ],
+        ..CiOptions::default()
+    };
+    let mut k8s_options = base_options.clone();
+    k8s_options.runner_profile = Some(RunnerProfile::CanixK8sV1);
+    k8s_options.k8s_consolidation = K8sConsolidation::PlacementOnly;
+
+    let before_files = ci::files(FilesRequest {
+        provider: CiProvider::Actions,
+        platform: Platform::Github,
+        crow: &CrowCiConfig::default(),
+        runtime: Runtime::Nix,
+        package: &pkg,
+        file_suffix: Some("alpha"),
+        self_check: disabled_self_check(),
+        runners: &runners,
+        options: base_options,
+        step_runners: &BTreeMap::new(),
+    })
+    .expect("render baseline");
+
+    let after_files = ci::files(FilesRequest {
+        provider: CiProvider::Actions,
+        platform: Platform::Github,
+        crow: &CrowCiConfig::default(),
+        runtime: Runtime::Nix,
+        package: &pkg,
+        file_suffix: Some("alpha"),
+        self_check: disabled_self_check(),
+        runners: &runners,
+        options: k8s_options,
+        step_runners: &BTreeMap::new(),
+    })
+    .expect("render placement-only");
+
+    // Exact same filenames in placement-only mode.
+    let before_paths: Vec<_> = before_files.iter().map(|f| &f.relative_path).collect();
+    let after_paths: Vec<_> = after_files.iter().map(|f| &f.relative_path).collect();
+    assert_eq!(before_paths, after_paths);
+
+    // Publish workflows remain byte-identical!
+    for (b, a) in before_files.iter().zip(&after_files) {
+        if !b.relative_path.to_string_lossy().contains("/ci-") {
+            assert_eq!(
+                b.content,
+                a.content,
+                "publish/release workflow {} drifted under placement-only!",
+                b.relative_path.display()
+            );
+        }
+    }
+
+    let ci_yaml = &after_files[0].content;
+    // Exact displayed job name preserved.
+    assert!(ci_yaml.contains("name: \"alpha / test\""));
+    assert!(ci_yaml.contains("permissions:\n  contents: read"));
+    assert!(ci_yaml.contains("persist-credentials: false"));
+    // Deterministic protected-event runs-on; NO public pool by default.
+    assert!(ci_yaml.contains(
+        "runs-on: ${{ (((github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected)) && vars.CANIX_K8S_CPU_V1_ENABLED == 'true') && 'canix-k8s-cpu-v1' || 'ubuntu-24.04' }}"
+    ));
+    assert!(!ci_yaml.contains("canix-k8s-public-v1"));
+    assert!(!ci_yaml.contains("CANIX_K8S_PUBLIC_V1_ENABLED"));
+    // Dual-path preflight & hosted fallback conditioning.
+    assert!(ci_yaml.contains("- name: ARC image preflight"));
+    assert!(ci_yaml.contains("if: ${{ runner.environment == 'self-hosted' }}"));
+    assert!(ci_yaml.contains("/nix/var/nix/db/db.sqlite"));
+    assert!(ci_yaml.contains("for bin in nix attic sccache skopeo;"));
+    assert!(ci_yaml.contains("/run/canix/runner-tier.json"));
+    assert!(ci_yaml.contains("userns-nix-sandbox)"));
+    assert!(ci_yaml.contains("generic-baseline)"));
+    assert!(ci_yaml.contains("nix_remote=\"local\""));
+    assert!(ci_yaml.contains("sandbox = false"));
+    assert!(ci_yaml.contains("sandbox = true"));
+    assert!(ci_yaml.contains("canix-k8s-nar-publisher"));
+    // Install Nix & disk-deletion hack & 2-core CARGO_BUILD_JOBS clamp are hosted-only.
+    assert!(
+        ci_yaml.contains(
+            "- name: Install Nix\n        if: ${{ runner.environment != 'self-hosted' }}"
+        )
+    );
+    assert!(!ci_yaml.contains("      CARGO_BUILD_JOBS: \"2\""));
+    assert!(ci_yaml.contains(
+        "- name: Apply hosted Cargo parallelism clamp\n        if: ${{ runner.environment != 'self-hosted' }}"
+    ));
+    assert!(ci_yaml.contains("RUSTDOCFLAGS: \"-D warnings\""));
+    // Portable extra_setup runs on both; sudo disk-deletion runs on hosted only.
+    assert!(
+        ci_yaml
+            .contains("- name: Project setup 1\n        run: git submodule update --init vendor/a")
+    );
+    assert!(ci_yaml.contains(
+        "- name: Project setup 2\n        if: ${{ runner.environment != 'self-hosted' }}\n        run: sudo rm -rf /usr/local/lib/android"
+    ));
+    // Concurrency cancels superseded PR runs only, never protected pushes.
+    assert!(ci_yaml.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"));
+    // Valid YAML + security invariants pass.
+    k8s_profile::validate_qualification_workflow_security(ci_yaml, false)
+        .expect("security invariants");
+}
+
+#[test]
+fn quarantined_public_pool_is_opt_in_zero_secret_and_never_enters_kvm_or_trusted() {
+    let pkg = sample_package("pub-crate", BTreeMap::new(), false, false, None);
+    let runners = default_runners("ubuntu-24.04");
+    let options = CiOptions {
+        runner_profile: Some(RunnerProfile::CanixK8sV1),
+        allow_public_k8s_pool: true,
+        required_gates: vec![
+            RequiredGate {
+                secret: None,
+                id: "public-safe".to_owned(),
+                run: "nix develop -c echo ok".to_owned(),
+                runtime: None,
+                timeout_minutes: 10,
+                env: BTreeMap::new(),
+                artifacts: None,
+            },
+            RequiredGate {
+                secret: Some("INTEGRATION_KEY".to_owned()),
+                id: "secret-gate".to_owned(),
+                run: "nix develop -c echo secret".to_owned(),
+                runtime: None,
+                timeout_minutes: 10,
+                env: BTreeMap::from([(
+                    "INTEGRATION_KEY".to_owned(),
+                    "${{ secrets.INTEGRATION_KEY }}".to_owned(),
+                )]),
+                artifacts: None,
+            },
+            RequiredGate {
+                secret: None,
+                id: "legacy-docker".to_owned(),
+                run: "docker build -f Dockerfile .".to_owned(),
+                runtime: None,
+                timeout_minutes: 10,
+                env: BTreeMap::new(),
+                artifacts: None,
+            },
+        ],
+        ..CiOptions::default()
+    };
+
+    let files = ci::primary_files(FilesRequest {
+        provider: CiProvider::Actions,
+        platform: Platform::Github,
+        crow: &CrowCiConfig::default(),
+        runtime: Runtime::Nix,
+        package: &pkg,
+        file_suffix: None,
+        self_check: disabled_self_check(),
+        runners: &runners,
+        options,
+        step_runners: &BTreeMap::new(),
+    })
+    .expect("render public-pool CI");
+    let yaml = &files[0].content;
+
+    // Main test job allows canix-k8s-public-v1 strictly on UNTRUSTED events when var is true.
+    assert!(yaml.contains("(!((github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected)) && vars.CANIX_K8S_PUBLIC_V1_ENABLED == 'true') && 'canix-k8s-public-v1'"));
+    // Secret-bearing gate must NEVER route to canix-k8s-public-v1!
+    let secret_gate_section = yaml
+        .split("  gate-secret-gate:")
+        .nth(1)
+        .expect("gate-secret-gate section")
+        .split("  gate-legacy-docker:")
+        .next()
+        .expect("before legacy docker");
+    assert!(
+        !secret_gate_section.contains("canix-k8s-public-v1"),
+        "secret-bearing gate must never route to public pool:\n{secret_gate_section}"
+    );
+    // Legacy Docker gate stays on hosted Ubuntu!
+    let docker_gate_section = yaml
+        .split("  gate-legacy-docker:")
+        .nth(1)
+        .expect("gate-legacy-docker section")
+        .split("  changes:")
+        .next()
+        .expect("before changes");
+    assert!(docker_gate_section.contains("runs-on: ubuntu-24.04\n"));
+    assert!(!docker_gate_section.contains("canix-k8s-"));
+
+    // Quarantined NAR output step is gated strictly on protected + self-hosted + sandbox==true.
+    assert!(yaml.contains(
+        "runner.environment == 'self-hosted' && steps.canix-k8s-preflight.outputs.sandbox == 'true' && ((github.event_name == 'push' && github.ref_protected) || (github.event_name == 'workflow_dispatch' && github.ref_protected))"
+    ));
+    k8s_profile::validate_qualification_workflow_security(yaml, true).expect("security invariants");
+}
+
+#[test]
+fn kvm_tier_and_daemonless_oci_route_and_preserve_native_hosted_legs() {
+    let installables = vec![
+        ".#packages.x86_64-linux.default".to_owned(),
+        ".#checks.x86_64-linux.registry-postgresql-systemd".to_owned(),
+        ".#nixosTests.x86_64-linux.protected-pool".to_owned(),
+        ".#checks.x86_64-linux.nixos-tests/public-edge".to_owned(),
+        ".#packages.x86_64-linux.oci-syndb-cli".to_owned(),
+        ".#packages.aarch64-darwin.default".to_owned(),
+        ".#packages.aarch64-linux.default".to_owned(),
+    ];
+    let mut base_nix_build = NixBuildConfig {
+        kvm: true,
+        capture_results: true,
+        oci_publish_registry: Some("ghcr.io/caniko".to_owned()),
+        ..NixBuildConfig::default()
+    };
+    base_nix_build
+        .system_runners
+        .insert("x86_64-linux".to_owned(), "ubuntu-24.04".to_owned());
+    base_nix_build
+        .system_runners
+        .insert("aarch64-darwin".to_owned(), "macos-15".to_owned());
+    base_nix_build
+        .system_runners
+        .insert("aarch64-linux".to_owned(), "ubuntu-24.04-arm".to_owned());
+
+    // Consolidated planning partitions into 1 CPU group per system + 1 isolated KVM group.
+    let consolidated =
+        plan_consolidated_nix_groups(&installables, &base_nix_build).expect("plan groups");
+    assert_eq!(consolidated.max_parallel, Some(1));
+    assert!(consolidated.capture_results);
+    assert!(consolidated.groups.contains_key("nix-kvm-x86_64-linux"));
+    assert!(consolidated.groups.contains_key("nix-cpu-x86_64-linux"));
+    assert!(consolidated.groups.contains_key("nix-cpu-aarch64-darwin"));
+    assert!(consolidated.groups.contains_key("nix-cpu-aarch64-linux"));
+
+    let kvm_members = &consolidated.groups["nix-kvm-x86_64-linux"];
+    assert_eq!(kvm_members.len(), 3);
+    assert!(kvm_members.contains(&".#nixosTests.x86_64-linux.protected-pool".to_owned()));
+    assert!(kvm_members.contains(&".#checks.x86_64-linux.registry-postgresql-systemd".to_owned()));
+    assert!(kvm_members.contains(&".#checks.x86_64-linux.nixos-tests/public-edge".to_owned()));
+
+    let cpu_members = &consolidated.groups["nix-cpu-x86_64-linux"];
+    assert_eq!(cpu_members.len(), 2);
+    assert!(cpu_members.contains(&".#packages.x86_64-linux.default".to_owned()));
+    assert!(cpu_members.contains(&".#packages.x86_64-linux.oci-syndb-cli".to_owned()));
+
+    // Render grouped workflow through full init_ci path with allow_public_k8s_pool = true
+    // and verify KVM NEVER routes to canix-k8s-public-v1, asserts /dev/kvm without sudo on ARC,
+    // and OCI uses daemonless skopeo without docker.sock.
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").expect("flake.nix");
+    fs::write(
+        dir.path().join("simit.toml"),
+        r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+k8s_consolidation = "consolidated"
+allow_public_k8s_pool = true
+nix_builds = [
+  ".#packages.x86_64-linux.default",
+  ".#checks.x86_64-linux.registry-postgresql-systemd",
+  ".#nixosTests.x86_64-linux.protected-pool",
+  ".#packages.x86_64-linux.oci-syndb-cli",
+  ".#packages.aarch64-darwin.default",
+  ".#packages.aarch64-linux.default",
+]
+
+[ci.nix_build]
+only = true
+kvm = true
+capture_results = true
+oci_publish_registry = "ghcr.io/caniko"
+
+[ci.nix_build.system_runners]
+x86_64-linux = "ubuntu-24.04"
+aarch64-darwin = "macos-15"
+aarch64-linux = "ubuntu-24.04-arm"
+"#,
+    )
+    .expect("write simit.toml");
+
+    let out = common::simit()
+        .current_dir(dir.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .expect("init ci");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let wf = fs::read_to_string(dir.path().join(".github/workflows/nix-builds.yaml"))
+        .expect("read nix-builds.yaml");
+    assert!(wf.contains("max-parallel: 1"));
+    assert!(wf.contains("fail-fast: false"));
+    assert!(
+        wf.contains("CANIX_K8S_KVM_V1_ENABLED == 'true') && 'canix-k8s-kvm-v1' || 'ubuntu-24.04'")
+    );
+    assert!(wf.contains("CANIX_K8S_CPU_V1_ENABLED == 'true') && 'canix-k8s-cpu-v1'"));
+    // Native macOS & aarch64-linux preserved on hosted runners!
+    assert!(wf.contains("system: \"aarch64-darwin\"\n            runner: \"macos-15\""));
+    assert!(wf.contains("system: \"aarch64-linux\"\n            runner: \"ubuntu-24.04-arm\""));
+    // ARC KVM asserts unprivileged R/W /dev/kvm without sudo chmod; hosted keeps sudo chmod.
+    assert!(wf.contains(
+        "- name: Verify ARC KVM capability\n        if: ${{ runner.environment == 'self-hosted' }}"
+    ));
+    let arc_kvm_block = wf
+        .split("- name: Verify ARC KVM capability")
+        .nth(1)
+        .expect("ARC KVM block")
+        .split("- name: Enable hosted KVM")
+        .next()
+        .expect("before hosted KVM");
+    assert!(arc_kvm_block.contains("test -c /dev/kvm"));
+    assert!(arc_kvm_block.contains("test -r /dev/kvm && test -w /dev/kvm"));
+    assert!(!arc_kvm_block.contains("sudo"));
+    assert!(wf.contains(
+        "- name: Enable hosted KVM\n        if: ${{ runner.environment != 'self-hosted' }}"
+    ));
+    // Daemonless OCI via skopeo, zero docker.sock!
+    assert!(wf.contains("- name: Inspect daemonless OCI archive digests (skopeo)"));
+    assert!(wf.contains("- name: Publish daemonless OCI archive (skopeo copy)"));
+    assert!(wf.contains("skopeo_cmd copy"));
+    assert!(!wf.contains("/var/run/docker.sock"));
+    // Protected push non-cancellation.
+    assert!(wf.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"));
+    k8s_profile::validate_qualification_workflow_security(&wf, true).expect("security invariants");
+}
+
+#[test]
+fn gate_inventory_prover_catches_dropped_no_default_features_and_selects_execution_mode() {
+    // 1. Uniform feature-free, non-publishable workspace qualifies for --workspace.
+    let uniform_pkgs = vec![
+        sample_package("u-a", BTreeMap::new(), false, false, None),
+        sample_package("u-b", BTreeMap::new(), false, false, None),
+    ];
+    let uniform_opts = CiOptions {
+        runner_profile: Some(RunnerProfile::CanixK8sV1),
+        k8s_consolidation: K8sConsolidation::Consolidated,
+        all_features: false,
+        ..CiOptions::default()
+    };
+    assert_eq!(
+        analyze_workspace_aggregate_eligibility(&uniform_pkgs, &uniform_opts),
+        WorkspaceAggregateDecision::WorkspaceAggregate
+    );
+    let uniform_plan =
+        plan_consolidated_rust_ci(&uniform_pkgs, &uniform_opts, false).expect("uniform plan");
+    assert!(
+        uniform_plan
+            .recorded_steps
+            .iter()
+            .any(|s| s.command.contains("--workspace"))
+    );
+
+    // 2. Workspace with default features / doctests / MSRV / dep edges forces single-pod sequential -p.
+    let mut pkg_with_feat = sample_package(
+        "f-a",
+        BTreeMap::from([
+            ("default".to_owned(), vec!["std".to_owned()]),
+            ("std".to_owned(), vec![]),
+        ]),
+        true,
+        true,
+        Some("1.88"),
+    );
+    pkg_with_feat.dependencies.push(Dependency {
+        name: "f-b".to_owned(),
+        source: None,
+        path: Some(Utf8PathBuf::from("../f-b")),
+        kind: None,
+        optional: true,
+        uses_default_features: false,
+        features: Vec::new(),
+        target: None,
+        rename: None,
+        req: Some("0.1.0".to_owned()),
+    });
+    let pkg_plain = sample_package("f-b", BTreeMap::new(), false, true, Some("1.88"));
+    let mixed_pkgs = vec![pkg_with_feat, pkg_plain];
+    let mixed_opts = CiOptions {
+        runner_profile: Some(RunnerProfile::CanixK8sV1),
+        k8s_consolidation: K8sConsolidation::Consolidated,
+        with_nextest: true,
+        with_msrv: true,
+        all_features: false,
+        ..CiOptions::default()
+    };
+    assert!(matches!(
+        analyze_workspace_aggregate_eligibility(&mixed_pkgs, &mixed_opts),
+        WorkspaceAggregateDecision::SequentialPackages { .. }
+    ));
+    let plan = plan_consolidated_rust_ci(&mixed_pkgs, &mixed_opts, false).expect("mixed plan");
+    assert!(
+        plan.recorded_steps
+            .iter()
+            .any(|s| s.command.contains("-p f-a") && s.command.contains("--no-default-features"))
+    );
+    assert!(plan.recorded_steps.iter().any(|s| {
+        s.command
+            .contains("cargo test --doc -p f-a --no-default-features")
+    }));
+
+    // 3. Dropping a `-p --no-default-features` gate is caught by GateInventory::verify_equivalent!
+    let mut tampered = plan.after_inventory.clone();
+    let dropped_count = tampered.gates.len();
+    tampered.gates.retain(|g| {
+        !(g.package.as_deref() == Some("f-a")
+            && g.default_features_mode == DefaultFeaturesMode::NoDefaultFeatures
+            && g.command_kind == GateCommandKind::CargoNextest)
+    });
+    assert!(tampered.gates.len() < dropped_count);
+    let diff = plan
+        .before_inventory
+        .verify_equivalent(&tampered)
+        .expect_err("must detect dropped --no-default-features gate");
+    assert!(diff.missing_after.iter().any(|g| {
+        g.package.as_deref() == Some("f-a")
+            && g.default_features_mode == DefaultFeaturesMode::NoDefaultFeatures
+            && g.command_kind == GateCommandKind::CargoNextest
+    }));
+}
+
+#[test]
+fn consolidated_48_crate_workspace_collapses_fanout_keeps_publishers_byte_identical_and_matches_registry()
+ {
+    // 1. First verify init_ci:267 aggregate + member publisher rejection remains completely intact!
+    let reject_dir = TempDir::new().expect("tempdir");
+    write_workspace_fixture(
+        reject_dir.path(),
+        2,
+        r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+workspace = true
+workspace_strategy = "aggregate"
+publish_crates = true
+publish_strategy = "members"
+"#,
+        true,
+        false,
+    );
+    let reject_out = common::simit()
+        .current_dir(reject_dir.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .expect("init ci aggregate rejection");
+    assert!(!reject_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&reject_out.stderr).contains(
+            "aggregate workspace CI cannot be combined with crate or platform publishing"
+        )
+    );
+
+    // 2. Build a 48-crate workspace fixture matching queryfabric/bekiper/nix-provenance shapes
+    //    (publish_crates = true, publish_strategy = "members", mixed default features, doctests,
+    //    plus mixed CPU + KVM + OCI nix_builds, and legacy Forgejo step_runners cleared on GitHub).
+    let base_dir = TempDir::new().expect("base tempdir");
+    let cons_dir = TempDir::new().expect("cons tempdir");
+    let base_toml = r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner = "ubuntu-24.04"
+workspace = true
+with_nextest = true
+with_audit = true
+with_deny = true
+with_docs = true
+publish_crates = true
+publish_strategy = "members"
+all_features = false
+nix_builds = [
+  ".#packages.x86_64-linux.app",
+  ".#checks.x86_64-linux.module-eval",
+  ".#checks.x86_64-linux.registry-postgresql-systemd",
+  ".#nixosTests.x86_64-linux.tuwunel-private-rooms-vmtest",
+  ".#oci-app",
+]
+
+[ci.step_runners]
+cargo-test = "atlas-nix-trusted"
+
+[ci.nix_build]
+kvm = true
+capture_results = true
+"#;
+    let cons_toml = format!(
+        "{base_toml}\n"
+    )
+    .replace(
+        "runner = \"ubuntu-24.04\"",
+        "runner = \"ubuntu-24.04\"\nrunner_profile = \"canix-k8s-v1\"\nk8s_consolidation = \"consolidated\"",
+    );
+
+    write_workspace_fixture(base_dir.path(), 48, base_toml, true, true);
+    write_workspace_fixture(cons_dir.path(), 48, &cons_toml, true, true);
+
+    let base_out = common::simit()
+        .current_dir(base_dir.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .expect("baseline init ci");
+    assert!(
+        base_out.status.success(),
+        "baseline stderr: {}",
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+
+    let cons_out = common::simit()
+        .current_dir(cons_dir.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .expect("consolidated init ci");
+    assert!(
+        cons_out.status.success(),
+        "consolidated stderr: {}",
+        String::from_utf8_lossy(&cons_out.stderr)
+    );
+
+    // Verify step_runners clearing for GitHub stayed intact (no atlas-nix-trusted leaked!).
+    let ci_yaml = fs::read_to_string(cons_dir.path().join(".github/workflows/ci.yaml"))
+        .expect("read consolidated ci.yaml");
+    assert!(!ci_yaml.contains("atlas-nix-trusted"));
+
+    // Verify workflow fan-out collapsed from 48 ci-*.yaml files down to 1 ci.yaml!
+    let base_ci_count = fs::read_dir(base_dir.path().join(".github/workflows"))
+        .expect("read base workflows")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ci-"))
+        .count();
+    assert_eq!(base_ci_count, 48);
+
+    let cons_ci_files: Vec<String> = fs::read_dir(cons_dir.path().join(".github/workflows"))
+        .expect("read cons workflows")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name == "ci.yaml" || name.starts_with("ci-"))
+        .collect();
+    assert_eq!(cons_ci_files, vec!["ci.yaml".to_owned()]);
+
+    // Single Linux Rust qualification job executing every crate sequentially + final assertion!
+    let parsed_ci: serde_yaml::Value = serde_yaml::from_str(&ci_yaml).expect("valid YAML");
+    let jobs = parsed_ci["jobs"].as_mapping().expect("jobs mapping");
+    let job_ids: BTreeSet<&str> = jobs.keys().filter_map(serde_yaml::Value::as_str).collect();
+    assert_eq!(job_ids, BTreeSet::from(["test", "changes"]));
+    assert!(ci_yaml.contains("run_gate 'pkg:crate-00:test-no-default-features'"));
+    assert!(ci_yaml.contains("run_gate 'pkg:crate-47:clippy'"));
+    assert!(ci_yaml.contains("- name: Assert all consolidated gate outcomes"));
+
+    // Prove EVERY non-qualification workflow (all 48 member publish workflows) is BYTE-IDENTICAL!
+    let non_qual_names = |dir: &Path| -> BTreeSet<String> {
+        fs::read_dir(dir.join(".github/workflows"))
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name != "ci.yaml" && !name.starts_with("ci-") && name != "nix-builds.yaml"
+            })
+            .collect()
+    };
+    let base_non_qual = non_qual_names(base_dir.path());
+    let cons_non_qual = non_qual_names(cons_dir.path());
+    assert_eq!(base_non_qual, cons_non_qual);
+    // 48 publish-crate-* + 48 release-crate-* workflows preserved byte-for-byte.
+    assert_eq!(base_non_qual.len(), 96);
+    for name in &base_non_qual {
+        let base_bytes = fs::read_to_string(base_dir.path().join(".github/workflows").join(name))
+            .expect("base publisher");
+        let cons_bytes = fs::read_to_string(cons_dir.path().join(".github/workflows").join(name))
+            .expect("cons publisher");
+        assert_eq!(
+            base_bytes, cons_bytes,
+            "non-qualification workflow {name} was not byte-identical!"
+        );
+    }
+    // Nix builds bounded to max-parallel: 1 with isolated nix-kvm group and fail-fast: false!
+    let nix_wf = fs::read_to_string(cons_dir.path().join(".github/workflows/nix-builds.yaml"))
+        .expect("read nix-builds.yaml");
+    assert!(nix_wf.contains("max-parallel: 1"));
+    assert!(nix_wf.contains("fail-fast: false"));
+    assert!(nix_wf.contains("group: \"nix-cpu\""));
+    assert!(nix_wf.contains("group: \"nix-kvm\""));
+    assert!(nix_wf.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"));
+
+    // `--check --diff` passes cleanly after generation!
+    let check_out = common::simit()
+        .current_dir(cons_dir.path())
+        .args([
+            "init",
+            "ci",
+            "--platform",
+            "github",
+            "--runtime",
+            "nix",
+            "--check",
+            "--diff",
+        ])
+        .output()
+        .expect("init ci --check");
+    assert!(
+        check_out.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    // Expected-file registry + YAML syntax audit matches 100% with zero drift!
+    assert!(cons_dir.path().join(".github/workflows/ci.yaml").is_file());
+    assert!(
+        cons_dir
+            .path()
+            .join(".github/workflows/nix-builds.yaml")
+            .is_file()
+    );
+    assert!(
+        !cons_dir
+            .path()
+            .join(".github/workflows/ci-crate-00.yaml")
+            .exists()
+    );
+    let audit = registry::audit_ci(cons_dir.path()).expect("audit_ci");
+    assert_eq!(audit.status, FeatureStatus::Managed, "audit: {audit:#?}");
+    assert!(audit.changed_files.is_empty(), "changed: {audit:#?}");
+    assert!(audit.missing_files.is_empty(), "missing: {audit:#?}");
+    assert!(audit.extra_generated_files.is_empty(), "extra: {audit:#?}");
+    assert!(audit.findings.is_empty(), "findings: {audit:#?}");
+}
+
+#[test]
+fn consolidation_edge_cases_single_crate_divergent_deps_om_ci_replace_and_preflight_daemon_override()
+ {
+    // 1. Single-crate repo with non-empty default features must NOT collapse into
+    //    --workspace without --no-default-features!
+    let single_default = vec![sample_package(
+        "solo",
+        BTreeMap::from([
+            ("default".to_owned(), vec!["extra".to_owned()]),
+            ("extra".to_owned(), vec![]),
+        ]),
+        true,
+        false,
+        None,
+    )];
+    let solo_opts = CiOptions {
+        runner_profile: Some(RunnerProfile::CanixK8sV1),
+        k8s_consolidation: K8sConsolidation::Consolidated,
+        all_features: false,
+        ..CiOptions::default()
+    };
+    assert!(matches!(
+        analyze_workspace_aggregate_eligibility(&single_default, &solo_opts),
+        WorkspaceAggregateDecision::SequentialPackages { .. }
+    ));
+    let solo_plan =
+        plan_consolidated_rust_ci(&single_default, &solo_opts, false).expect("solo plan");
+    assert!(
+        solo_plan
+            .recorded_steps
+            .iter()
+            .any(|s| s.gate_id == "pkg:solo:test-no-default-features")
+    );
+
+    // 2. Multi-crate workspace where two crates enable DIFFERENT features on a shared
+    //    dependency (`serde`) must NOT collapse into `--workspace` (which would unify features).
+    let mut dep_a = sample_package("dep-a", BTreeMap::new(), true, false, None);
+    dep_a.dependencies.push(Dependency {
+        name: "serde".to_owned(),
+        source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+        path: None,
+        kind: None,
+        optional: false,
+        uses_default_features: true,
+        features: vec![],
+        target: None,
+        rename: None,
+        req: Some("^1".to_owned()),
+    });
+    let mut dep_b = sample_package("dep-b", BTreeMap::new(), true, false, None);
+    dep_b.dependencies.push(Dependency {
+        name: "serde".to_owned(),
+        source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+        path: None,
+        kind: None,
+        optional: false,
+        uses_default_features: true,
+        features: vec!["derive".to_owned()],
+        target: None,
+        rename: None,
+        req: Some("^1".to_owned()),
+    });
+    let div_opts = CiOptions {
+        runner_profile: Some(RunnerProfile::CanixK8sV1),
+        k8s_consolidation: K8sConsolidation::Consolidated,
+        workspace_strategy: WorkspaceStrategy::Aggregate,
+        ..CiOptions::default()
+    };
+    assert!(matches!(
+        analyze_workspace_aggregate_eligibility(&[dep_a, dep_b], &div_opts),
+        WorkspaceAggregateDecision::SequentialPackages { .. }
+    ));
+
+    // 3. `om_ci = Replace` with no docs/msrv has empty recorded_steps and must NOT emit
+    //    an empty-expected ledger assertion that would fail at runtime.
+    let clean_pkg = vec![sample_package("clean", BTreeMap::new(), true, false, None)];
+    let om_opts = CiOptions {
+        runner_profile: Some(RunnerProfile::CanixK8sV1),
+        k8s_consolidation: K8sConsolidation::Consolidated,
+        om_ci: OmCiMode::Replace,
+        with_docs: false,
+        with_msrv: false,
+        workspace_strategy: WorkspaceStrategy::Aggregate,
+        ..CiOptions::default()
+    };
+    let (om_wf, om_plan) = render_consolidated_rust_workflow(
+        &clean_pkg,
+        SelfCheckOptions {
+            enabled: false,
+            release: false,
+            runner_override: None,
+            windows_runner_override: None,
+            packages: &[],
+            workspace: true,
+        },
+        &default_runners("ubuntu-latest"),
+        &om_opts,
+        K8sProfileContext::new(
+            RunnerProfile::CanixK8sV1,
+            K8sConsolidation::Consolidated,
+            false,
+        ),
+    )
+    .expect("om_ci replace consolidated workflow");
+    assert!(om_plan.recorded_steps.is_empty());
+    assert!(
+        !om_wf
+            .content
+            .contains("Initialize consolidated gate inventory")
+    );
+    assert!(
+        !om_wf
+            .content
+            .contains("Assert all consolidated gate outcomes")
+    );
+    // 4. Preflight script overrides container-default NIX_REMOTE=local to daemon on userns-nix-sandbox.
+    assert!(
+        om_wf
+            .content
+            .contains("daemon|unix://*) nix_remote=\"$NIX_REMOTE\" ;;")
+    );
+    assert!(om_wf.content.contains("*) nix_remote=\"daemon\" ;;"));
+    // And upload-artifact uses/with have no spurious blank line between them.
+    assert!(!om_wf.content.contains("upload-artifact@\n\n        with:"));
+}

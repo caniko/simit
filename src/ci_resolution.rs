@@ -343,6 +343,9 @@ pub struct ResolvedCiInputs {
     cargo_over_meaningful_flake: bool,
     pub runner: Option<String>,
     pub windows_runner: Option<String>,
+    pub runner_profile: Option<crate::config::RunnerProfile>,
+    pub k8s_consolidation: crate::config::K8sConsolidation,
+    pub allow_public_k8s_pool: bool,
     pub step_runners: BTreeMap<String, String>,
     pub granular: bool,
     pub workspace: bool,
@@ -502,6 +505,16 @@ impl ResolvedCiInputs {
         if publish_crates && publish_strategy == crate::config::PublishStrategy::ReleasePlz {
             crate::render::release_plz::validate_gate_runtimes(&required_gates, runtime)?;
         }
+        if cfg.ci.runner_profile.is_some() {
+            if runtime != Runtime::Nix {
+                bail!(
+                    "[ci].runner_profile = \"canix-k8s-v1\" requires --runtime nix (GitHub Actions + Nix)"
+                );
+            }
+            if let Some(cli_runner) = cli.runner.as_deref() {
+                crate::render::ci::k8s_profile::hosted_ubuntu_fallback_for_label(cli_runner)?;
+            }
+        }
 
         Ok(Self {
             runtime,
@@ -516,6 +529,9 @@ impl ResolvedCiInputs {
                 .clone()
                 .or(config.windows_runner)
                 .or(inference.windows_runner),
+            runner_profile: cfg.ci.runner_profile,
+            k8s_consolidation: cfg.ci.effective_k8s_consolidation(),
+            allow_public_k8s_pool: cfg.ci.allow_public_k8s_pool,
             step_runners: {
                 let mut m = if cli.reset_step_runners {
                     BTreeMap::new()
@@ -607,6 +623,9 @@ impl ResolvedCiInputs {
         CiOptions {
             tag_prefix: cfg.release.tag_prefix,
             nix_setup_action_ref: cfg.ci.nix_setup_action_ref.clone(),
+            runner_profile: self.runner_profile,
+            k8s_consolidation: self.k8s_consolidation,
+            allow_public_k8s_pool: self.allow_public_k8s_pool,
             nix_builds: cfg.ci.nix_builds.clone(),
             components: cfg.ci.components.clone(),
             repository_checks: true,
@@ -698,6 +717,9 @@ impl ResolvedCiInputs {
         // validation rejects both together.
         ci.runner = runner.filter(|_| ci.nix_system_runners.is_empty());
         ci.windows_runner = windows_runner;
+        ci.runner_profile = self.runner_profile;
+        ci.k8s_consolidation = cfg.ci.k8s_consolidation;
+        ci.allow_public_k8s_pool = self.allow_public_k8s_pool;
         ci.workspace = self.workspace;
         ci.workspace_strategy = self.workspace_strategy;
         ci.publish_strategy = self.publish_strategy;
