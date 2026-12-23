@@ -2346,3 +2346,164 @@ aarch64-darwin = "macos-15"
         );
     }
 }
+
+#[test]
+fn pr198_review_regressions_docker_nix_builds_stay_hosted_and_consolidated_independent_lanes_checkout_head()
+ {
+    // 1. Matrix Nix build with Docker-dependent `extra_setup` stays on hosted runners and uses
+    //    hosted Nix/setup steps even under `runner_profile = "canix-k8s-v1"`.
+    {
+        let dir = TempDir::new().expect("matrix docker tempdir");
+        fs::write(dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").expect("flake.nix");
+        fs::write(
+            dir.path().join("simit.toml"),
+            r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+nix_builds = [".#checks.x86_64-linux.app"]
+
+[ci.nix_build]
+only = true
+extra_setup = ["docker info"]
+"#,
+        )
+        .expect("write matrix docker simit.toml");
+
+        let out = common::simit()
+            .current_dir(dir.path())
+            .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+            .output()
+            .expect("init ci matrix docker");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/nix-builds.yaml"))
+            .expect("read matrix nix-builds.yaml");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&wf).expect("parse yaml");
+        assert_eq!(
+            parsed["jobs"]["build"]["runs-on"].as_str(),
+            Some("ubuntu-latest"),
+            "Docker-dependent matrix Nix build must stay on hosted runner:\n{wf}"
+        );
+        assert!(
+            !wf.contains(CANIX_K8S_CPU_V1.label),
+            "Docker-dependent matrix Nix build must not reference ARC CPU pool:\n{wf}"
+        );
+        assert!(
+            !wf.contains("ARC image preflight"),
+            "Docker-dependent matrix Nix build must use hosted Nix setup:\n{wf}"
+        );
+        assert!(
+            wf.contains("docker info"),
+            "setup command must be preserved"
+        );
+    }
+
+    // 2. Grouped Nix build and dependency job with Docker-dependent `extra_setup` both stay on
+    //    hosted runners under `runner_profile = "canix-k8s-v1"`.
+    {
+        let dir = TempDir::new().expect("grouped docker tempdir");
+        fs::write(dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").expect("flake.nix");
+        fs::write(
+            dir.path().join("simit.toml"),
+            r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+nix_builds = [".#checks.x86_64-linux.app"]
+
+[ci.nix_build]
+only = true
+capture_results = true
+check_systems = ["x86_64-linux"]
+extra_setup = ["docker info"]
+dependency_installables = [".#packages.x86_64-linux.deps"]
+
+[ci.nix_build.groups]
+app = [".#checks.x86_64-linux.app"]
+"#,
+        )
+        .expect("write grouped docker simit.toml");
+
+        let out = common::simit()
+            .current_dir(dir.path())
+            .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+            .output()
+            .expect("init ci grouped docker");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/nix-builds.yaml"))
+            .expect("read grouped nix-builds.yaml");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&wf).expect("parse yaml");
+        assert_eq!(
+            parsed["jobs"]["build"]["runs-on"].as_str(),
+            Some("ubuntu-latest"),
+            "Docker-dependent grouped Nix build must stay on hosted runner:\n{wf}"
+        );
+        assert_eq!(
+            parsed["jobs"]["dependencies"]["runs-on"].as_str(),
+            Some("ubuntu-latest"),
+            "Docker-dependent Nix dependency job must stay on hosted runner:\n{wf}"
+        );
+        assert!(
+            !wf.contains(CANIX_K8S_CPU_V1.label),
+            "Docker-dependent grouped/dependency Nix jobs must not reference ARC CPU pool:\n{wf}"
+        );
+        assert!(
+            !wf.contains("ARC image preflight"),
+            "Docker-dependent grouped/dependency Nix jobs must use hosted Nix setup:\n{wf}"
+        );
+    }
+
+    // 3. Consolidating `independent_lanes = true` preserves source-head checkout (`repository` +
+    //    `ref` + `persist-credentials: false`) matching independent lanes and required gates.
+    {
+        let pkgs = vec![sample_package("alpha", BTreeMap::new(), false, false, None)];
+        let opts = CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            k8s_consolidation: K8sConsolidation::Consolidated,
+            independent_lanes: true,
+            ..CiOptions::default()
+        };
+        let (wf, _) = render_consolidated_rust_workflow(
+            &pkgs,
+            SelfCheckOptions {
+                enabled: false,
+                release: false,
+                runner_override: None,
+                windows_runner_override: None,
+                packages: &[],
+                workspace: true,
+            },
+            &default_runners("ubuntu-latest"),
+            &opts,
+            K8sProfileContext::new(
+                RunnerProfile::CanixK8sV1,
+                K8sConsolidation::Consolidated,
+                false,
+            ),
+        )
+        .expect("render consolidated independent lanes");
+        assert!(
+            wf.content
+                .contains("repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}"),
+            "consolidated independent_lanes workflow must check out PR head repo:\n{}",
+            wf.content
+        );
+        assert!(
+            wf.content
+                .contains("ref: ${{ github.event.pull_request.head.sha || github.sha }}"),
+            "consolidated independent_lanes workflow must check out PR head sha:\n{}",
+            wf.content
+        );
+        assert!(wf.content.contains("persist-credentials: false"));
+    }
+}

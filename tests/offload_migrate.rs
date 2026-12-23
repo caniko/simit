@@ -1255,3 +1255,119 @@ use flake .
         assert!(!plan.edits[0].after_content.contains("linker = \"gcc\""));
     }
 }
+
+#[test]
+fn offload_migrate_preserves_quoted_watch_file_args_and_unrelated_export_assignments() {
+    // 1. Quoted `watch_file` arguments containing spaces are pruned as whole AST argument spans,
+    //    leaving valid bash syntax and preserving quoted surviving paths.
+    let watch_dir = TempDir::new().expect("watch tempdir");
+    init_git_repo(watch_dir.path());
+    let watch_envrc = concat!(
+        "strict_env\n",
+        "watch_file \"../nix-opencode-lsp/a b.nix\" flake.nix\n",
+        "watch_file '../nix-opencode-lsp/c d.nix' \"my dir/flake.lock\"\n",
+        "watch_file \"../nix-opencode-lsp/only spaced.nix\"\n",
+        "use flake git+https://github.com/caniko/harbor-rs.git#opencode-lsp\n",
+        "use flake .\n",
+    );
+    fs::write(watch_dir.path().join(".envrc"), watch_envrc).expect("write watch .envrc");
+    commit_all(watch_dir.path(), "initial");
+
+    let plan = plan_offload_migration(watch_dir.path(), false).expect("plan watch_file");
+    assert_eq!(plan.edits.len(), 1);
+    assert!(
+        plan.findings.is_empty(),
+        "unexpected findings: {:?}",
+        plan.findings
+    );
+    assert_eq!(
+        plan.edits[0].after_content,
+        "strict_env\nwatch_file flake.nix\nwatch_file \"my dir/flake.lock\"\nuse flake .\n"
+    );
+    apply_offload_migration(&plan).expect("apply watch_file migration");
+    let bash_check = Command::new("bash")
+        .arg("-n")
+        .arg(watch_dir.path().join(".envrc"))
+        .output()
+        .expect("run bash -n");
+    assert!(
+        bash_check.status.success(),
+        "rewritten .envrc failed bash -n: {}",
+        String::from_utf8_lossy(&bash_check.stderr)
+    );
+
+    // Expanded watch_file arguments referencing nix-opencode-lsp are deferred to manual review.
+    let complex_watch_dir = TempDir::new().expect("complex watch tempdir");
+    init_git_repo(complex_watch_dir.path());
+    let complex_watch_envrc = concat!(
+        "watch_file \"../nix-opencode-lsp/${SUB}/a.nix\" flake.nix\n",
+        "use flake git+https://github.com/caniko/harbor-rs.git#opencode-lsp\n",
+        "use flake .\n",
+    );
+    fs::write(complex_watch_dir.path().join(".envrc"), complex_watch_envrc)
+        .expect("write complex watch .envrc");
+    commit_all(complex_watch_dir.path(), "initial");
+    let complex_plan =
+        plan_offload_migration(complex_watch_dir.path(), false).expect("plan complex watch");
+    assert!(
+        complex_plan.findings.iter().any(|f| {
+            f.rule_id == "envrc.remove-opencode-lsp"
+                && f.status == FindingStatus::ManualReviewRequired
+        }),
+        "expected manual-review finding for expanded watch_file arg: {:?}",
+        complex_plan.findings
+    );
+    assert!(
+        complex_plan.edits[0]
+            .after_content
+            .contains("watch_file \"../nix-opencode-lsp/${SUB}/a.nix\" flake.nix")
+    );
+
+    // 2. Multi-assignment `export` declarations retain unrelated assignments when retiring
+    //    hardcoded `-rust-default-` overrides under `--allow-host-policy-retirement`.
+    let export_dir = TempDir::new().expect("export tempdir");
+    init_git_repo(export_dir.path());
+    let export_envrc = concat!(
+        "strict_env\n",
+        "export RUSTC=/nix/store/hash-rust-default-1/bin/rustc APP_MODE=integration\n",
+        "export PATH=\"/nix/store/hash-rust-default-1/bin:$PATH\" FOO=bar\n",
+        "export PATH=\"/nix/store/hash-rust-default-1/bin:/opt/app/bin:$PATH\" BAZ=qux\n",
+        "export -x RUSTDOC=/nix/store/hash-rust-default-1/bin/rustdoc KEEP_ME=1\n",
+        "use flake .\n",
+    );
+    fs::write(export_dir.path().join(".envrc"), export_envrc).expect("write export .envrc");
+    commit_all(export_dir.path(), "initial");
+
+    let export_plan = plan_offload_migration(export_dir.path(), true).expect("plan export");
+    assert_eq!(export_plan.edits.len(), 1);
+    assert_eq!(
+        export_plan.edits[0].after_content,
+        concat!(
+            "strict_env\n",
+            "export APP_MODE=integration\n",
+            "export FOO=bar\n",
+            "export PATH=\"/opt/app/bin:$PATH\" BAZ=qux\n",
+            "export -x RUSTDOC=/nix/store/hash-rust-default-1/bin/rustdoc KEEP_ME=1\n",
+            "use flake .\n",
+        )
+    );
+    assert!(
+        export_plan.findings.iter().any(|f| {
+            f.rule_id == "envrc.retire-hardcoded-rust-store"
+                && f.status == FindingStatus::ManualReviewRequired
+        }),
+        "export with option flags must require manual review: {:?}",
+        export_plan.findings
+    );
+    apply_offload_migration(&export_plan).expect("apply export migration");
+    let export_bash = Command::new("bash")
+        .arg("-n")
+        .arg(export_dir.path().join(".envrc"))
+        .output()
+        .expect("run bash -n on export .envrc");
+    assert!(
+        export_bash.status.success(),
+        "rewritten export .envrc failed bash -n: {}",
+        String::from_utf8_lossy(&export_bash.stderr)
+    );
+}

@@ -2,9 +2,9 @@
 use super::consolidation::push_k8s_extra_setup_steps;
 use super::k8s_profile::{
     K8sProfileContext, cpu_runs_on_expr, env_references_secrets, hosted_ubuntu_fallback,
-    is_kvm_installable, kvm_runs_on_expr, partition_hosted_cargo_jobs_clamp_map,
-    push_hosted_cargo_jobs_clamp_step, push_k8s_kvm_steps, push_k8s_nix_setup_steps,
-    text_references_secrets,
+    is_kvm_installable, is_legacy_docker_command, kvm_runs_on_expr,
+    partition_hosted_cargo_jobs_clamp_map, push_hosted_cargo_jobs_clamp_step, push_k8s_kvm_steps,
+    push_k8s_nix_setup_steps, text_references_secrets,
 };
 use super::{
     NixSetupActionRef, Platform, ResolvedRunner, Result, StepCondition, nix_groups,
@@ -127,6 +127,11 @@ pub(super) fn job(
     if options.dependency_installables.is_empty() {
         return Ok(());
     }
+    let legacy_docker = extra_setup
+        .iter()
+        .chain(&options.extra_setup)
+        .any(|s| is_legacy_docker_command(s));
+    let job_k8s = if legacy_docker { None } else { k8s };
     let any_classified_kvm = plan
         .iter()
         .chain(options.dependency_installables.iter())
@@ -136,7 +141,7 @@ pub(super) fn job(
         .iter()
         .any(|inst| is_kvm_installable(inst, &options.kvm_installables))
         || (options.kvm && !any_classified_kvm);
-    let dep_runs_on = if let Some(k8s) = k8s {
+    let dep_runs_on = if let Some(job_k8s) = job_k8s {
         let fallback = hosted_ubuntu_fallback(runner);
         if dep_needs_kvm {
             kvm_runs_on_expr(fallback)
@@ -152,7 +157,7 @@ pub(super) fn job(
                     .iter()
                     .chain(&options.extra_setup)
                     .any(|s| text_references_secrets(s));
-            cpu_runs_on_expr(fallback, k8s.allow_public_k8s_pool, has_secrets)
+            cpu_runs_on_expr(fallback, job_k8s.allow_public_k8s_pool, has_secrets)
         }
     } else {
         runs_on(runner)
@@ -164,7 +169,7 @@ pub(super) fn job(
     }
     let mut hosted_jobs_clamp: Option<String> = None;
     let mut filtered_options_storage;
-    let dep_options = if k8s.is_some() {
+    let dep_options = if job_k8s.is_some() {
         let (remaining, clamp) = partition_hosted_cargo_jobs_clamp_map(&options.extra_env);
         hosted_jobs_clamp = clamp;
         if hosted_jobs_clamp.is_some() {
@@ -190,21 +195,21 @@ pub(super) fn job(
     if let Some(jobs) = &hosted_jobs_clamp {
         push_hosted_cargo_jobs_clamp_step(workflow, jobs);
     }
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         push_k8s_nix_setup_steps(workflow, substituters, keys, nix_setup);
     } else {
         push_install_nix_step_with_cache(workflow, Platform::Github, substituters, keys, nix_setup);
     }
     push_required_env_step(workflow, &options.required_secrets);
     provision_python(workflow, runner);
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         if dep_needs_kvm {
             push_k8s_kvm_steps(workflow, false, false);
         }
     } else if options.kvm {
         push_hosted_kvm_step(workflow, false);
     }
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         push_k8s_extra_setup_steps(workflow, extra_setup);
         push_k8s_extra_setup_steps(workflow, &options.extra_setup);
     } else {

@@ -615,47 +615,141 @@ fn is_custom_cache_home_directive(trimmed_line: &str, var: &str) -> bool {
         || trimmed_line.starts_with(&format!("{prefix_unset} "))
 }
 
-fn is_opencode_lsp_watch_file(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix("watch_file") else {
-        return false;
-    };
-    if !rest.starts_with(char::is_whitespace) {
-        return false;
-    }
-    let args: Vec<&str> = rest.split_whitespace().collect();
-    !args.is_empty()
-        && args.iter().all(|arg| {
-            let clean = arg.trim_matches(['\'', '"']);
-            clean.contains("../nix-opencode-lsp/")
-                || clean.ends_with("/nix-opencode-lsp/lib/default.nix")
-        })
+enum WatchFileAction {
+    None,
+    DeleteLine,
+    RewriteLine(String),
+    ManualReview(&'static str),
 }
 
-fn strip_opencode_lsp_from_mixed_watch_file(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let rest = trimmed.strip_prefix("watch_file")?;
-    if !rest.starts_with(char::is_whitespace) {
+enum CommandArgs<'a> {
+    Simple(Vec<tree_sitter::Node<'a>>),
+    Complex,
+}
+
+fn collect_simple_command_args(node: tree_sitter::Node<'_>) -> CommandArgs<'_> {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return CommandArgs::Complex;
+    };
+    let mut args = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.id() == name_node.id() || child.kind() == "comment" {
+            continue;
+        }
+        if child.start_byte() < name_node.start_byte() {
+            return CommandArgs::Complex;
+        }
+        if matches!(
+            child.kind(),
+            "file_redirect" | "heredoc_redirect" | "herestring_redirect"
+        ) {
+            return CommandArgs::Complex;
+        }
+        args.push(child);
+    }
+    CommandArgs::Simple(args)
+}
+
+fn node_has_shell_expansion(node: tree_sitter::Node<'_>) -> bool {
+    if matches!(
+        node.kind(),
+        "simple_expansion"
+            | "expansion"
+            | "command_substitution"
+            | "process_substitution"
+            | "arithmetic_expansion"
+    ) {
+        return true;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if node_has_shell_expansion(child) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bash_literal_arg_value(content: &str, node: tree_sitter::Node<'_>) -> Option<String> {
+    if node_has_shell_expansion(node) {
         return None;
     }
-    let args: Vec<&str> = rest.split_whitespace().collect();
-    let has_lsp = args.iter().any(|arg| {
-        let clean = arg.trim_matches(['\'', '"']);
-        clean.contains("../nix-opencode-lsp/")
-    });
-    let kept: Vec<&str> = args
-        .into_iter()
-        .filter(|arg| {
-            let clean = arg.trim_matches(['\'', '"']);
-            !clean.contains("../nix-opencode-lsp/")
-        })
-        .collect();
-    if has_lsp && !kept.is_empty() {
-        let indent_len = line.len() - line.trim_start().len();
-        let indent = &line[..indent_len];
-        Some(format!("{indent}watch_file {}", kept.join(" ")))
-    } else {
-        None
+    let text = node.utf8_text(content.as_bytes()).ok()?;
+    match node.kind() {
+        "word" => Some(text.to_owned()),
+        "raw_string" => text
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map(str::to_owned),
+        "string" => text
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .map(str::to_owned),
+        "concatenation" => {
+            let mut out = String::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                out.push_str(&bash_literal_arg_value(content, child)?);
+            }
+            Some(out)
+        }
+        _ => None,
     }
+}
+
+fn is_opencode_lsp_watch_path(path: &str) -> bool {
+    path.contains("../nix-opencode-lsp/") || path.ends_with("/nix-opencode-lsp/lib/default.nix")
+}
+
+fn classify_watch_file_node(
+    raw_line: &str,
+    content: &str,
+    node: tree_sitter::Node<'_>,
+) -> WatchFileAction {
+    let node_text = node.utf8_text(content.as_bytes()).unwrap_or("");
+    if !node_text.contains("nix-opencode-lsp") {
+        return WatchFileAction::None;
+    }
+    let CommandArgs::Simple(args) = collect_simple_command_args(node) else {
+        return WatchFileAction::ManualReview(
+            "watch_file referencing nix-opencode-lsp uses prefixes or redirections; review manually",
+        );
+    };
+    if args.is_empty() {
+        return WatchFileAction::None;
+    }
+    let mut has_lsp = false;
+    let mut kept_raw: Vec<&str> = Vec::new();
+    for arg in args {
+        let Ok(raw_arg) = arg.utf8_text(content.as_bytes()) else {
+            return WatchFileAction::ManualReview(
+                "watch_file referencing nix-opencode-lsp has unreadable argument; review manually",
+            );
+        };
+        match bash_literal_arg_value(content, arg) {
+            Some(literal) if is_opencode_lsp_watch_path(&literal) => {
+                has_lsp = true;
+            }
+            None if raw_arg.contains("nix-opencode-lsp") => {
+                return WatchFileAction::ManualReview(
+                    "watch_file referencing nix-opencode-lsp uses shell expansion or complex quoting; review manually",
+                );
+            }
+            Some(_) | None => {
+                kept_raw.push(raw_arg);
+            }
+        }
+    }
+    if !has_lsp {
+        return WatchFileAction::None;
+    }
+    if kept_raw.is_empty() || kept_raw.iter().all(|arg| *arg == "--") {
+        return WatchFileAction::DeleteLine;
+    }
+    let indent_len = raw_line.len() - raw_line.trim_start().len();
+    let indent = &raw_line[..indent_len];
+    WatchFileAction::RewriteLine(format!("{indent}watch_file {}", kept_raw.join(" ")))
 }
 
 fn is_opencode_lsp_use_flake(trimmed: &str) -> bool {
@@ -712,30 +806,46 @@ fn is_rust_default_store_segment(segment: &str) -> bool {
     clean.starts_with("/nix/store/") && clean.contains("-rust-default-")
 }
 
-fn classify_rust_default_store_line(raw_line: &str, code_trimmed: &str) -> RustStoreLineAction {
-    if !(code_trimmed.contains("/nix/store/") && code_trimmed.contains("-rust-default-")) {
-        return RustStoreLineAction::None;
+enum SingleRustAssignmentAction {
+    Unchanged,
+    Remove,
+    Rewrite(String),
+    ManualReview(&'static str),
+}
+
+fn classify_single_rust_store_assignment(
+    content: &str,
+    node: tree_sitter::Node<'_>,
+) -> SingleRustAssignmentAction {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return SingleRustAssignmentAction::Unchanged;
+    };
+    let Ok(var_name) = name_node.utf8_text(content.as_bytes()) else {
+        return SingleRustAssignmentAction::Unchanged;
+    };
+    let Some(value_node) = node.child_by_field_name("value") else {
+        return SingleRustAssignmentAction::Unchanged;
+    };
+    let Ok(rhs) = value_node.utf8_text(content.as_bytes()) else {
+        return SingleRustAssignmentAction::Unchanged;
+    };
+    if !(rhs.contains("/nix/store/") && rhs.contains("-rust-default-")) {
+        return SingleRustAssignmentAction::Unchanged;
     }
-    if let Some(rest) = code_trimmed.strip_prefix("PATH_add ") {
-        let args: Vec<&str> = rest.split_whitespace().collect();
-        if args.len() == 1 && is_rust_default_store_segment(args[0]) {
-            return RustStoreLineAction::DeleteLine;
+    if var_name == "RUSTC" || var_name == "RUSTDOC" {
+        if bash_literal_arg_value(content, value_node)
+            .is_some_and(|literal| is_rust_default_store_segment(&literal))
+        {
+            return SingleRustAssignmentAction::Remove;
         }
-        return RustStoreLineAction::ManualReview(
-            "PATH_add contains both hardcoded rust-default store path and additional entries; review manually",
+        return SingleRustAssignmentAction::ManualReview(
+            "RUSTC/RUSTDOC assignment references rust-default store path in complex form; review manually",
         );
     }
-    let normalized = code_trimmed
-        .strip_prefix("export ")
-        .unwrap_or(code_trimmed)
-        .trim();
-    if normalized.starts_with("RUSTC=") || normalized.starts_with("RUSTDOC=") {
-        return RustStoreLineAction::DeleteLine;
-    }
-    if let Some(rhs) = normalized.strip_prefix("PATH=") {
+    if var_name == "PATH" {
         let rhs = rhs.trim();
         if rhs.contains("$(") || rhs.contains('`') {
-            return RustStoreLineAction::ManualReview(
+            return SingleRustAssignmentAction::ManualReview(
                 "PATH assignment with hardcoded rust-default store path uses command substitution; review manually",
             );
         }
@@ -748,7 +858,7 @@ fn classify_rust_default_store_line(raw_line: &str, code_trimmed: &str) -> RustS
         } else if !rhs.contains(['"', '\'', ' ', '\t']) {
             ("", rhs)
         } else {
-            return RustStoreLineAction::ManualReview(
+            return SingleRustAssignmentAction::ManualReview(
                 "PATH assignment with hardcoded rust-default store path uses complex quoting; review manually",
             );
         };
@@ -763,7 +873,7 @@ fn classify_rust_default_store_line(raw_line: &str, code_trimmed: &str) -> RustS
             }
         }
         if !removed_any {
-            return RustStoreLineAction::ManualReview(
+            return SingleRustAssignmentAction::ManualReview(
                 "PATH assignment references rust-default store path in non-standard form; review manually",
             );
         }
@@ -771,21 +881,116 @@ fn classify_rust_default_store_line(raw_line: &str, code_trimmed: &str) -> RustS
             .iter()
             .all(|seg| seg.is_empty() || *seg == "$PATH" || *seg == "${PATH}");
         if only_path_ref {
-            return RustStoreLineAction::DeleteLine;
+            return SingleRustAssignmentAction::Remove;
         }
-        let indent_len = raw_line.len() - raw_line.trim_start().len();
-        let indent = &raw_line[..indent_len];
-        let export_prefix = if code_trimmed.starts_with("export ") {
-            "export "
-        } else {
-            ""
-        };
         let new_value = kept.join(":");
-        return RustStoreLineAction::RewriteLine(format!(
-            "{indent}{export_prefix}PATH={quote}{new_value}{quote}"
-        ));
+        return SingleRustAssignmentAction::Rewrite(format!("PATH={quote}{new_value}{quote}"));
     }
-    RustStoreLineAction::None
+    SingleRustAssignmentAction::Unchanged
+}
+
+fn classify_rust_default_store_node(
+    raw_line: &str,
+    content: &str,
+    node: tree_sitter::Node<'_>,
+) -> RustStoreLineAction {
+    let node_text = node.utf8_text(content.as_bytes()).unwrap_or("");
+    if !(node_text.contains("/nix/store/") && node_text.contains("-rust-default-")) {
+        return RustStoreLineAction::None;
+    }
+    let indent_len = raw_line.len() - raw_line.trim_start().len();
+    let indent = &raw_line[..indent_len];
+    match node.kind() {
+        "command" => {
+            let CommandArgs::Simple(args) = collect_simple_command_args(node) else {
+                return RustStoreLineAction::ManualReview(
+                    "PATH_add with hardcoded rust-default store path uses prefixes or redirections; review manually",
+                );
+            };
+            if args.len() == 1
+                && bash_literal_arg_value(content, args[0])
+                    .is_some_and(|literal| is_rust_default_store_segment(&literal))
+            {
+                RustStoreLineAction::DeleteLine
+            } else {
+                RustStoreLineAction::ManualReview(
+                    "PATH_add contains both hardcoded rust-default store path and additional entries; review manually",
+                )
+            }
+        }
+        "variable_assignment" => match classify_single_rust_store_assignment(content, node) {
+            SingleRustAssignmentAction::Unchanged => RustStoreLineAction::None,
+            SingleRustAssignmentAction::Remove => RustStoreLineAction::DeleteLine,
+            SingleRustAssignmentAction::Rewrite(rewritten) => {
+                RustStoreLineAction::RewriteLine(format!("{indent}{rewritten}"))
+            }
+            SingleRustAssignmentAction::ManualReview(reason) => {
+                RustStoreLineAction::ManualReview(reason)
+            }
+        },
+        "declaration_command" => {
+            let trimmed_node = node_text.trim_start();
+            if !(trimmed_node.starts_with("export ") || trimmed_node.starts_with("export\t")) {
+                return RustStoreLineAction::ManualReview(
+                    "declaration with hardcoded rust-default store path uses non-export keyword; review manually",
+                );
+            }
+            let mut modified = false;
+            let mut kept_items: Vec<String> = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "comment" {
+                    continue;
+                }
+                if child.kind() == "variable_assignment" {
+                    match classify_single_rust_store_assignment(content, child) {
+                        SingleRustAssignmentAction::Unchanged => {
+                            let Ok(text) = child.utf8_text(content.as_bytes()) else {
+                                return RustStoreLineAction::ManualReview(
+                                    "export declaration with hardcoded rust-default store path has unreadable assignment; review manually",
+                                );
+                            };
+                            kept_items.push(text.to_owned());
+                        }
+                        SingleRustAssignmentAction::Remove => {
+                            modified = true;
+                        }
+                        SingleRustAssignmentAction::Rewrite(rewritten) => {
+                            modified = true;
+                            kept_items.push(rewritten);
+                        }
+                        SingleRustAssignmentAction::ManualReview(reason) => {
+                            return RustStoreLineAction::ManualReview(reason);
+                        }
+                    }
+                } else if matches!(child.kind(), "variable_name" | "word") {
+                    let Ok(text) = child.utf8_text(content.as_bytes()) else {
+                        return RustStoreLineAction::ManualReview(
+                            "export declaration with hardcoded rust-default store path has unreadable argument; review manually",
+                        );
+                    };
+                    if text.starts_with('-') {
+                        return RustStoreLineAction::ManualReview(
+                            "export declaration with hardcoded rust-default store path uses option flags; review manually",
+                        );
+                    }
+                    kept_items.push(text.to_owned());
+                } else {
+                    return RustStoreLineAction::ManualReview(
+                        "export declaration with hardcoded rust-default store path uses complex syntax; review manually",
+                    );
+                }
+            }
+            if !modified {
+                RustStoreLineAction::None
+            } else if kept_items.is_empty() {
+                RustStoreLineAction::DeleteLine
+            } else {
+                RustStoreLineAction::RewriteLine(format!("{indent}export {}", kept_items.join(" ")))
+            }
+        }
+        _ => RustStoreLineAction::None,
+    }
 }
 
 fn is_rustc_wrapper_empty_line(trimmed: &str) -> bool {
@@ -846,13 +1051,13 @@ enum EnvrcTopLevelStmt {
 /// literals, compound control flow, or multi-statement lines (`a; b`) map to
 /// `None` so line-based matchers can never rewrite literal data or split a
 /// multi-statement construct.
-fn classify_envrc_top_level_rows(
+fn classify_envrc_top_level_rows<'a>(
     content: &str,
-    root: tree_sitter::Node<'_>,
+    root: tree_sitter::Node<'a>,
     num_lines: usize,
-) -> Vec<Option<EnvrcTopLevelStmt>> {
+) -> Vec<Option<(EnvrcTopLevelStmt, tree_sitter::Node<'a>)>> {
     let mut row_counts = vec![0usize; num_lines];
-    let mut row_kinds = vec![None; num_lines];
+    let mut row_nodes = vec![None; num_lines];
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         if child.kind() == "comment" {
@@ -874,18 +1079,20 @@ fn classify_envrc_top_level_rows(
         if start_row != end_row || start_row >= num_lines {
             continue;
         }
-        row_kinds[start_row] = match child.kind() {
-            "command" => classify_bash_command(content, child),
-            "declaration_command" | "variable_assignment" => Some(EnvrcTopLevelStmt::Assignment),
+        row_nodes[start_row] = match child.kind() {
+            "command" => classify_bash_command(content, child).map(|kind| (kind, child)),
+            "declaration_command" | "variable_assignment" => {
+                Some((EnvrcTopLevelStmt::Assignment, child))
+            }
             _ => None,
         };
     }
     for (row, count) in row_counts.into_iter().enumerate() {
         if count != 1 {
-            row_kinds[row] = None;
+            row_nodes[row] = None;
         }
     }
-    row_kinds
+    row_nodes
 }
 
 fn classify_bash_command(content: &str, node: tree_sitter::Node<'_>) -> Option<EnvrcTopLevelStmt> {
@@ -932,9 +1139,11 @@ fn selected_shell_from_envrc(envrc_content: Option<&str>) -> String {
     }
     let code_only = strip_bash_comments_preserving_lines(content, root);
     let code_lines: Vec<&str> = code_only.lines().collect();
-    let row_kinds = classify_envrc_top_level_rows(content, root, code_lines.len());
+    let row_nodes = classify_envrc_top_level_rows(content, root, code_lines.len());
     for (idx, line) in code_lines.iter().enumerate() {
-        if row_kinds.get(idx).copied().flatten() != Some(EnvrcTopLevelStmt::UseFlake) {
+        if row_nodes.get(idx).and_then(|entry| entry.map(|(k, _)| k))
+            != Some(EnvrcTopLevelStmt::UseFlake)
+        {
             continue;
         }
         let trimmed = line.trim();
@@ -1042,37 +1251,35 @@ fn plan_envrc_migration(
 
     let raw_lines: Vec<&str> = content.lines().collect();
     let code_lines: Vec<&str> = code_only.lines().collect();
-    let row_kinds = classify_envrc_top_level_rows(content, root, raw_lines.len());
+    let row_nodes = classify_envrc_top_level_rows(content, root, raw_lines.len());
 
     // Only remove `watch_file ../nix-opencode-lsp/...` when a redundant
     // `use flake ...#opencode-lsp` line is also being retired and no kept
     // `use flake` directive still overrides `nix-opencode-lsp`.
     let has_redundant_lsp_use_flake = code_lines.iter().enumerate().any(|(idx, line)| {
-        row_kinds.get(idx).copied().flatten() == Some(EnvrcTopLevelStmt::UseFlake)
+        row_nodes.get(idx).and_then(|entry| entry.map(|(k, _)| k))
+            == Some(EnvrcTopLevelStmt::UseFlake)
             && is_opencode_lsp_use_flake(line.trim())
     });
     let has_kept_lsp_input_override = code_lines.iter().enumerate().any(|(idx, line)| {
         let trimmed = line.trim();
-        row_kinds.get(idx).copied().flatten() == Some(EnvrcTopLevelStmt::UseFlake)
+        row_nodes.get(idx).and_then(|entry| entry.map(|(k, _)| k))
+            == Some(EnvrcTopLevelStmt::UseFlake)
             && !is_opencode_lsp_use_flake(trimmed)
             && trimmed.contains("nix-opencode-lsp")
     });
     let retire_lsp_watch = has_redundant_lsp_use_flake && !has_kept_lsp_input_override;
 
-    let has_hardcoded_rust_store =
-        raw_lines
-            .iter()
-            .zip(code_lines.iter())
-            .enumerate()
-            .any(|(idx, (raw, code))| {
-                matches!(
-                    row_kinds.get(idx).copied().flatten(),
-                    Some(EnvrcTopLevelStmt::PathAdd | EnvrcTopLevelStmt::Assignment)
-                ) && !matches!(
-                    classify_rust_default_store_line(raw, code.trim()),
+    let has_hardcoded_rust_store = raw_lines.iter().enumerate().any(|(idx, raw)| {
+        matches!(
+            row_nodes.get(idx).copied().flatten(),
+            Some((EnvrcTopLevelStmt::PathAdd | EnvrcTopLevelStmt::Assignment, node))
+                if !matches!(
+                    classify_rust_default_store_node(raw, content, node),
                     RustStoreLineAction::None
                 )
-            });
+        )
+    });
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut hunks: Vec<DigestBoundHunk> = Vec::new();
@@ -1081,39 +1288,51 @@ fn plan_envrc_migration(
     for (idx, (&line, &code_line)) in raw_lines.iter().zip(code_lines.iter()).enumerate() {
         let line_no = idx + 1;
         let code_trimmed = code_line.trim();
-        let stmt_kind = row_kinds.get(idx).copied().flatten();
+        let row_entry = row_nodes.get(idx).copied().flatten();
+        let stmt_kind = row_entry.map(|(kind, _)| kind);
 
         // Rule (a): redundant opencode-lsp watch_file / use flake
-        if retire_lsp_watch
-            && stmt_kind == Some(EnvrcTopLevelStmt::WatchFile)
-            && is_opencode_lsp_watch_file(code_trimmed)
-        {
-            changed = true;
-            hunks.push(DigestBoundHunk {
-                rule_id: "envrc.remove-opencode-lsp".to_owned(),
-                description: "remove redundant nix-opencode-lsp watch_file".to_owned(),
-                start_line: line_no,
-                end_line: line_no,
-                before_sha256: sha256_hex(line.as_bytes()),
-                after_sha256: sha256_hex(b""),
-            });
-            continue;
-        }
-        if retire_lsp_watch
-            && stmt_kind == Some(EnvrcTopLevelStmt::WatchFile)
-            && let Some(rewritten) = strip_opencode_lsp_from_mixed_watch_file(code_line)
-        {
-            changed = true;
-            hunks.push(DigestBoundHunk {
-                rule_id: "envrc.remove-opencode-lsp".to_owned(),
-                description: "strip redundant nix-opencode-lsp entry from watch_file".to_owned(),
-                start_line: line_no,
-                end_line: line_no,
-                before_sha256: sha256_hex(line.as_bytes()),
-                after_sha256: sha256_hex(rewritten.as_bytes()),
-            });
-            out_lines.push(rewritten);
-            continue;
+        if retire_lsp_watch && let Some((EnvrcTopLevelStmt::WatchFile, node)) = row_entry {
+            match classify_watch_file_node(line, content, node) {
+                WatchFileAction::DeleteLine => {
+                    changed = true;
+                    hunks.push(DigestBoundHunk {
+                        rule_id: "envrc.remove-opencode-lsp".to_owned(),
+                        description: "remove redundant nix-opencode-lsp watch_file".to_owned(),
+                        start_line: line_no,
+                        end_line: line_no,
+                        before_sha256: sha256_hex(line.as_bytes()),
+                        after_sha256: sha256_hex(b""),
+                    });
+                    continue;
+                }
+                WatchFileAction::RewriteLine(rewritten) => {
+                    changed = true;
+                    hunks.push(DigestBoundHunk {
+                        rule_id: "envrc.remove-opencode-lsp".to_owned(),
+                        description: "strip redundant nix-opencode-lsp entry from watch_file"
+                            .to_owned(),
+                        start_line: line_no,
+                        end_line: line_no,
+                        before_sha256: sha256_hex(line.as_bytes()),
+                        after_sha256: sha256_hex(rewritten.as_bytes()),
+                    });
+                    out_lines.push(rewritten);
+                    continue;
+                }
+                WatchFileAction::ManualReview(reason) => {
+                    findings.push(MigrationFinding {
+                        relative_path: relative_path.to_path_buf(),
+                        rule_id: "envrc.remove-opencode-lsp".to_owned(),
+                        status: FindingStatus::ManualReviewRequired,
+                        line: Some(line_no),
+                        message: reason.to_owned(),
+                    });
+                    out_lines.push(line.to_owned());
+                    continue;
+                }
+                WatchFileAction::None => {}
+            }
         }
         if stmt_kind == Some(EnvrcTopLevelStmt::UseFlake) && is_opencode_lsp_use_flake(code_trimmed)
         {
@@ -1187,11 +1406,9 @@ fn plan_envrc_migration(
             out_lines.push(line.to_owned());
             continue;
         }
-        if matches!(
-            stmt_kind,
-            Some(EnvrcTopLevelStmt::PathAdd | EnvrcTopLevelStmt::Assignment)
-        ) {
-            match classify_rust_default_store_line(line, code_trimmed) {
+        if let Some((EnvrcTopLevelStmt::PathAdd | EnvrcTopLevelStmt::Assignment, node)) = row_entry
+        {
+            match classify_rust_default_store_node(line, content, node) {
                 RustStoreLineAction::DeleteLine => {
                     if allow_host_policy_retirement {
                         changed = true;

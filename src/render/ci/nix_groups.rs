@@ -2,7 +2,7 @@
 use super::consolidation::{push_k8s_extra_setup_steps_with_context, resolve_installable_system};
 use super::k8s_profile::{
     K8sProfileContext, env_references_secrets, hosted_ubuntu_fallback, is_kvm_installable,
-    is_oci_installable, partition_hosted_cargo_jobs_clamp_map,
+    is_legacy_docker_command, is_oci_installable, partition_hosted_cargo_jobs_clamp_map,
     push_daemonless_oci_steps_for_groups, push_hosted_cargo_jobs_clamp_step, push_k8s_concurrency,
     push_k8s_kvm_steps, push_k8s_nix_setup_steps, push_quarantined_nar_output_step,
     system_leg_runs_on, text_references_secrets, validate_qualification_workflow_security,
@@ -87,6 +87,13 @@ pub(super) fn render_with_k8s(
     } else {
         push_independent_source_concurrency(&mut workflow);
     }
+    let legacy_docker = extra_setup
+        .iter()
+        .chain(&options.extra_setup)
+        .chain(&options.post_build)
+        .chain(&options.post_build_always)
+        .any(|s| is_legacy_docker_command(s));
+    let job_k8s = if legacy_docker { None } else { k8s };
     let any_classified_kvm = installables
         .iter()
         .any(|inst| is_kvm_installable(inst, &options.kvm_installables));
@@ -100,8 +107,8 @@ pub(super) fn render_with_k8s(
         })
     };
     let any_k8s_kvm_group =
-        k8s.is_some() && options.groups.values().any(|members| group_is_kvm(members));
-    let k8s_matrix_runner = k8s.is_some();
+        job_k8s.is_some() && options.groups.values().any(|members| group_is_kvm(members));
+    let k8s_matrix_runner = job_k8s.is_some();
     let env_pairs: Vec<(String, String)> = options
         .extra_env
         .iter()
@@ -117,7 +124,7 @@ pub(super) fn render_with_k8s(
             .any(|s| text_references_secrets(s));
     let mut hosted_jobs_clamp: Option<String> = None;
     let mut filtered_options_storage;
-    let producer_options = if k8s.is_some() {
+    let producer_options = if job_k8s.is_some() {
         let (remaining, clamp) = partition_hosted_cargo_jobs_clamp_map(&options.extra_env);
         hosted_jobs_clamp = clamp;
         if hosted_jobs_clamp.is_some() {
@@ -162,7 +169,7 @@ pub(super) fn render_with_k8s(
             yaml_json_scalar(&serde_json::to_string(members)?)
         )
         .expect("write");
-        if let Some(k8s) = k8s {
+        if let Some(job_k8s) = job_k8s {
             let is_kvm = group_is_kvm(members);
             if native_runners {
                 let system = options.group_system(members)?;
@@ -170,7 +177,7 @@ pub(super) fn render_with_k8s(
                     system,
                     &options.system_runners[system],
                     is_kvm,
-                    k8s.allow_public_k8s_pool,
+                    job_k8s.allow_public_k8s_pool,
                     job_has_secrets,
                 );
                 write!(
@@ -190,7 +197,7 @@ pub(super) fn render_with_k8s(
                     &inferred_system,
                     fallback,
                     is_kvm,
-                    k8s.allow_public_k8s_pool,
+                    job_k8s.allow_public_k8s_pool,
                     job_has_secrets,
                 );
                 writeln!(
@@ -226,7 +233,7 @@ pub(super) fn render_with_k8s(
     if let Some(jobs) = &hosted_jobs_clamp {
         push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
     }
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         push_k8s_nix_setup_steps(&mut workflow, substituters, trusted_public_keys, nix_setup);
     } else {
         push_install_nix_step_with_cache(
@@ -285,13 +292,13 @@ pub(super) fn render_with_k8s(
         push_producer_env(w, producer_options);
     });
     if options.kvm || any_k8s_kvm_group {
-        if k8s.is_some() {
+        if job_k8s.is_some() {
             push_k8s_kvm_steps(&mut workflow, native_runners, true);
         } else {
             push_hosted_kvm_step(&mut workflow, native_runners);
         }
     }
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         push_k8s_extra_setup_steps_with_context(&mut workflow, extra_setup, |w| {
             push_producer_env(w, producer_options);
         });
@@ -342,7 +349,7 @@ pub(super) fn render_with_k8s(
         ).expect("write");
     }
     workflow.push_str("            *) echo 'Unknown Nix execution group' >&2; exit 1 ;;\n          esac\n          \"$SIMIT_CI_ENGINE\" ci nix-group --spec \"$SIMIT_NIX_BUILD_RESULTS/group-spec.json\"\n");
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         let mut group_oci: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, members) in &options.groups {
             let oci_members: Vec<String> = members

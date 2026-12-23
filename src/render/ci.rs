@@ -1919,6 +1919,13 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
     } else {
         push_platform_concurrency(&mut workflow, platform);
     }
+    let legacy_docker = extra_setup
+        .iter()
+        .chain(&options.extra_setup)
+        .chain(&options.post_build)
+        .chain(&options.post_build_always)
+        .any(|s| k8s_profile::is_legacy_docker_command(s));
+    let job_k8s = if legacy_docker { None } else { k8s };
     let any_classified_kvm = installables
         .iter()
         .any(|inst| k8s_profile::is_kvm_installable(inst, &options.kvm_installables));
@@ -1926,13 +1933,13 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
         k8s_profile::is_kvm_installable(inst, &options.kvm_installables)
             || (options.kvm && !any_classified_kvm)
     };
-    let k8s_mixed_tiers = k8s.is_some() && {
+    let k8s_mixed_tiers = job_k8s.is_some() && {
         let has_kvm = installables.iter().any(|i| row_is_kvm(i));
         let has_cpu = installables.iter().any(|i| !row_is_kvm(i));
         has_kvm && has_cpu
     };
     let k8s_all_kvm =
-        k8s.is_some() && !installables.is_empty() && installables.iter().all(|i| row_is_kvm(i));
+        job_k8s.is_some() && !installables.is_empty() && installables.iter().all(|i| row_is_kvm(i));
     let env_pairs: Vec<(String, String)> = options
         .extra_env
         .iter()
@@ -1951,14 +1958,14 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
     workflow.push_str("    runs-on: ");
     if native_runners || k8s_mixed_tiers {
         workflow.push_str("${{ matrix.runner }}\n    name: build (${{ matrix.installable }})");
-    } else if let Some(k8s) = k8s {
+    } else if let Some(job_k8s) = job_k8s {
         let fallback = k8s_profile::hosted_ubuntu_fallback(runner);
         if k8s_all_kvm {
             workflow.push_str(&k8s_profile::kvm_runs_on_expr(fallback));
         } else {
             workflow.push_str(&k8s_profile::cpu_runs_on_expr(
                 fallback,
-                k8s.allow_public_k8s_pool,
+                job_k8s.allow_public_k8s_pool,
                 job_has_secrets,
             ));
         }
@@ -1980,12 +1987,12 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
         for installable in installables {
             let system = options.installable_system(installable)?;
             let is_kvm = system == "x86_64-linux" && row_is_kvm(installable);
-            let row_runner = if let Some(k8s) = k8s {
+            let row_runner = if let Some(job_k8s) = job_k8s {
                 k8s_profile::system_leg_runs_on(
                     system,
                     &options.system_runners[system],
                     is_kvm,
-                    k8s.allow_public_k8s_pool,
+                    job_k8s.allow_public_k8s_pool,
                     job_has_secrets,
                 )
             } else {
@@ -1999,12 +2006,12 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
                 yaml_double_quote(&row_runner)
             )
             .expect("write");
-            if k8s.is_some() && (options.kvm || any_classified_kvm) {
+            if job_k8s.is_some() && (options.kvm || any_classified_kvm) {
                 writeln!(workflow, "            kvm: \"{is_kvm}\"").expect("write");
             }
         }
     } else if k8s_mixed_tiers {
-        let k8s = k8s.expect("k8s_mixed_tiers implies Some(k8s)");
+        let job_k8s = job_k8s.expect("k8s_mixed_tiers implies Some(job_k8s)");
         let fallback = k8s_profile::hosted_ubuntu_fallback(runner);
         workflow.push_str("        include:\n");
         for installable in installables {
@@ -2012,7 +2019,11 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
             let row_runner = if is_kvm {
                 k8s_profile::kvm_runs_on_expr(fallback)
             } else {
-                k8s_profile::cpu_runs_on_expr(fallback, k8s.allow_public_k8s_pool, job_has_secrets)
+                k8s_profile::cpu_runs_on_expr(
+                    fallback,
+                    job_k8s.allow_public_k8s_pool,
+                    job_has_secrets,
+                )
             };
             write!(
                 workflow,
@@ -2032,7 +2043,7 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
     }
     let mut hosted_jobs_clamp: Option<String> = None;
     let filtered_env_map;
-    let effective_extra_env = if k8s.is_some() {
+    let effective_extra_env = if job_k8s.is_some() {
         let (remaining, clamp) =
             k8s_profile::partition_hosted_cargo_jobs_clamp_map(&options.extra_env);
         hosted_jobs_clamp = clamp;
@@ -2062,7 +2073,7 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
     if let Some(jobs) = &hosted_jobs_clamp {
         k8s_profile::push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
     }
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         k8s_profile::push_k8s_nix_setup_steps(
             &mut workflow,
             substituters,
@@ -2082,8 +2093,8 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
     if native_runners {
         push_native_nix_runner_step(&mut workflow);
     }
-    if options.kvm || (k8s.is_some() && any_classified_kvm) {
-        if k8s.is_some() {
+    if options.kvm || (job_k8s.is_some() && any_classified_kvm) {
+        if job_k8s.is_some() {
             k8s_profile::push_k8s_kvm_steps(
                 &mut workflow,
                 native_runners,
@@ -2093,7 +2104,7 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
             push_hosted_kvm_step(&mut workflow, native_runners);
         }
     }
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         consolidation::push_k8s_extra_setup_steps(&mut workflow, extra_setup);
         consolidation::push_k8s_extra_setup_steps(&mut workflow, &options.extra_setup);
     } else {
@@ -2167,7 +2178,7 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
         for path in &options.artifact_paths {
             writeln!(workflow, "            {path}").expect("write");
         }
-    } else if k8s.is_some() {
+    } else if job_k8s.is_some() {
         write!(
             workflow,
             "        shell: bash\n        run: |\n          set -euo pipefail\n          out_paths=\"$({command} --print-out-paths \"$INSTALLABLE\")\"\n          printf '%s\\n' \"$out_paths\"\n          if [ -n \"${{CANIX_K8S_NAR_OUTPUT_LIST:-}}\" ] && [ \"${{CANIX_K8S_NIX_SANDBOX:-false}}\" = \"true\" ]; then\n            printf '%s\\n' \"$out_paths\" >> \"$CANIX_K8S_NAR_OUTPUT_LIST\"\n          fi\n"
@@ -2176,7 +2187,7 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
     } else {
         writeln!(workflow, "        run: {command} \"$INSTALLABLE\"").expect("write");
     }
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         let oci_installables: Vec<String> = installables
             .iter()
             .filter(|inst| k8s_profile::is_oci_installable(inst, &options.oci_installables))

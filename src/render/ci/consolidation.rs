@@ -1688,7 +1688,11 @@ pub fn render_consolidated_rust_workflow(
     workflow.push_str("    steps:\n");
     let checkout_version =
         github_action_version(Some(&runners.ci), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION);
-    push_k8s_checkout_step(&mut workflow, checkout_version);
+    if options.independent_lanes {
+        super::push_source_head_checkout_with_version(&mut workflow, checkout_version);
+    } else {
+        push_k8s_checkout_step(&mut workflow, checkout_version);
+    }
     if let Some(jobs) = &hosted_jobs_clamp {
         push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
     }
