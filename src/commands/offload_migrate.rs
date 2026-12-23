@@ -1216,8 +1216,11 @@ impl Projection {
         content: &str,
         policy: &mut CargoReplacementPolicy,
     ) -> Result<()> {
+        let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         ensure!(
-            self.schema_version == 1 && self.workspace_root == root && self.working_dir == root,
+            self.schema_version == 1
+                && (self.workspace_root == root || self.workspace_root == canonical_root)
+                && (self.working_dir == root || self.working_dir == canonical_root),
             "unexpected Harbor projection version or workspace"
         );
         let mut files = self.files.iter().filter(|file| file.rel_path == rel);

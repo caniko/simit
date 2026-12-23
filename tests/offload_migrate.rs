@@ -952,3 +952,80 @@ fn offload_migrate_scope4_review_regressions() {
     let cli_after = fs::read_to_string(cli_dir.path().join(".envrc")).expect("read");
     assert!(!cli_after.contains("opencode-lsp"));
 }
+
+#[cfg(unix)]
+#[test]
+fn offload_migrate_accepts_canonicalized_harbor_projection_via_symlinked_repo_path() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let parent = TempDir::new().expect("temp parent");
+    let real_repo = parent.path().join("real-repo");
+    fs::create_dir(&real_repo).expect("mkdir real");
+    init_git_repo(&real_repo);
+    fs::create_dir_all(real_repo.join(".cargo")).expect("mkdir .cargo");
+    let cargo_cfg = "[build]\njobs = 2\n";
+    fs::write(real_repo.join(".cargo/config.toml"), cargo_cfg).expect("write config");
+    commit_all(&real_repo, "initial");
+
+    let link_repo = parent.path().join("link-repo");
+    symlink(&real_repo, &link_repo).expect("symlink repo");
+
+    let canonical_root = fs::canonicalize(&real_repo).expect("canonicalize");
+    let digest = format!("{:x}", Sha256::digest(cargo_cfg.as_bytes()));
+    let bin_dir = parent.path().join("bin");
+    fs::create_dir(&bin_dir).expect("mkdir bin");
+    let fake_harbor = bin_dir.join("harbor-rs");
+    let report = serde_json::json!({
+        "schemaVersion": 1,
+        "workspaceRoot": canonical_root,
+        "workingDir": canonical_root,
+        "eligibleForRemote": true,
+        "projectCargoHomeOverride": null,
+        "files": [{
+            "relPath": ".cargo/config.toml",
+            "originalDigest": digest,
+        }],
+        "removedKeys": [{
+            "file": ".cargo/config.toml",
+            "key": "build.jobs",
+        }],
+    });
+    fs::write(
+        &fake_harbor,
+        format!("#!/bin/sh\nprintf '%s\\n' '{report}'\n"),
+    )
+    .expect("write fake harbor-rs");
+    fs::set_permissions(&fake_harbor, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir];
+    paths.extend(std::env::split_paths(&orig_path));
+    let joined_path = std::env::join_paths(paths).expect("join PATH");
+
+    let out = common::simit()
+        .env("PATH", joined_path)
+        .args([
+            "offload",
+            "migrate",
+            "--check",
+            "--diff",
+            "--allow-host-policy-retirement",
+            "--repo",
+            link_repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run simit offload migrate via symlinked path");
+    assert!(
+        !out.status.success(),
+        "expected --check to report pending edit, stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("pending hygiene updates"),
+        "unexpected stderr: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("-jobs = 2"), "stdout: {stdout}");
+}
