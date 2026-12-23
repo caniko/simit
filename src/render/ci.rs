@@ -212,6 +212,12 @@ pub struct CiOptions {
     pub runner_profile: Option<crate::config::RunnerProfile>,
     pub k8s_consolidation: crate::config::K8sConsolidation,
     pub allow_public_k8s_pool: bool,
+    /// Primary `nix flake check` realization requires KVM (populated from
+    /// `[ci.nix_build].kvm` or KVM installables in `[ci].nix_builds`).
+    pub k8s_kvm_primary: bool,
+    /// True when the selected workspace members are a strict subset of
+    /// `metadata.workspace_members` (prevents unsafe `--workspace` consolidation).
+    pub partial_workspace_selection: bool,
     /// CI-only cache policy; publication uses the separate nix_* fields.
     pub ci_nix_substituters: Vec<String>,
     pub ci_nix_trusted_public_keys: Vec<String>,
@@ -296,6 +302,8 @@ impl Default for CiOptions {
             runner_profile: None,
             k8s_consolidation: crate::config::K8sConsolidation::PlacementOnly,
             allow_public_k8s_pool: false,
+            k8s_kvm_primary: false,
+            partial_workspace_selection: false,
             ci_nix_substituters: Vec::new(),
             ci_nix_trusted_public_keys: Vec::new(),
             independent_lanes: false,
@@ -1274,6 +1282,7 @@ pub(crate) fn nix_flake_ci_file_with_events(
         push_branches,
         nix_setup,
         None,
+        false,
     )
 }
 
@@ -1290,6 +1299,7 @@ pub(crate) fn nix_flake_ci_file_with_k8s_profile(
     push_branches: &[String],
     nix_setup: Option<&NixSetupActionRef>,
     k8s: Option<k8s_profile::K8sProfileContext>,
+    kvm: bool,
 ) -> Result<GeneratedFile> {
     if platform == Platform::Gitlab {
         bail!("GitLab flake CI uses .gitlab-ci.yml");
@@ -1319,17 +1329,29 @@ pub(crate) fn nix_flake_ci_file_with_k8s_profile(
     } else {
         push_platform_concurrency(&mut workflow, platform);
     }
+    let flake_realizes_checks = components.is_empty() || components.contains(&CiComponent::Checks);
+    let flake_uses_kvm = k8s.is_some() && kvm && flake_realizes_checks;
     workflow.push_str("jobs:\n");
     workflow.push_str("  flake-check:\n");
+    if k8s.is_some() && !system_runners.is_empty() {
+        workflow.push_str(
+            "    name: flake-check (${{ matrix.system }}, ${{ matrix.display_runner }})\n",
+        );
+    }
     push_docs_gate_keys(&mut workflow, platform, &[]);
     if system_runners.is_empty() {
         workflow.push_str("    runs-on: ");
         if let Some(k8s) = k8s {
-            workflow.push_str(&k8s_profile::cpu_runs_on_expr(
-                k8s_profile::hosted_ubuntu_fallback(runner),
-                k8s.allow_public_k8s_pool,
-                false,
-            ));
+            let fallback = k8s_profile::hosted_ubuntu_fallback(runner);
+            if flake_uses_kvm {
+                workflow.push_str(&k8s_profile::kvm_runs_on_expr(fallback));
+            } else {
+                workflow.push_str(&k8s_profile::cpu_runs_on_expr(
+                    fallback,
+                    k8s.allow_public_k8s_pool,
+                    false,
+                ));
+            }
         } else {
             workflow.push_str(&runs_on(runner));
         }
@@ -1344,7 +1366,7 @@ pub(crate) fn nix_flake_ci_file_with_k8s_profile(
                 k8s_profile::system_leg_runs_on(
                     system,
                     runner,
-                    false,
+                    flake_uses_kvm,
                     k8s.allow_public_k8s_pool,
                     false,
                 )
@@ -1353,6 +1375,10 @@ pub(crate) fn nix_flake_ci_file_with_k8s_profile(
             };
             workflow.push_str("          - system: ");
             workflow.push_str(system);
+            if k8s.is_some() {
+                workflow.push_str("\n            display_runner: ");
+                workflow.push_str(runner);
+            }
             workflow.push_str("\n            runner: ");
             if resolved_runner.contains("${{") {
                 write!(workflow, "\"{}\"", yaml_double_quote(&resolved_runner)).expect("write");
@@ -1391,6 +1417,9 @@ pub(crate) fn nix_flake_ci_file_with_k8s_profile(
             &artifacts.trusted_public_keys,
             nix_setup,
         );
+        if flake_uses_kvm {
+            k8s_profile::push_k8s_kvm_steps(&mut workflow, !system_runners.is_empty(), false);
+        }
     } else {
         push_install_nix_step_with_cache(
             &mut workflow,
@@ -1909,8 +1938,14 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let job_has_secrets =
-        !options.required_secrets.is_empty() || k8s_profile::env_references_secrets(&env_pairs);
+    let job_has_secrets = !options.required_secrets.is_empty()
+        || k8s_profile::env_references_secrets(&env_pairs)
+        || extra_setup
+            .iter()
+            .chain(&options.extra_setup)
+            .chain(&options.post_build)
+            .chain(&options.post_build_always)
+            .any(|s| k8s_profile::text_references_secrets(s));
     workflow.push_str("jobs:\n  build:\n");
     push_docs_gate_keys(&mut workflow, platform, &[]);
     workflow.push_str("    runs-on: ");
@@ -1995,11 +2030,22 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
             workflow.push_str("\"\n");
         }
     }
+    let mut hosted_jobs_clamp: Option<String> = None;
+    let filtered_env_map;
+    let effective_extra_env = if k8s.is_some() {
+        let (remaining, clamp) =
+            k8s_profile::partition_hosted_cargo_jobs_clamp_map(&options.extra_env);
+        hosted_jobs_clamp = clamp;
+        filtered_env_map = remaining;
+        &filtered_env_map
+    } else {
+        &options.extra_env
+    };
     workflow.push_str("    env:\n");
-    if !options.extra_env.contains_key("NIX_CONFIG") {
+    if !effective_extra_env.contains_key("NIX_CONFIG") {
         workflow.push_str("      NIX_CONFIG: \"experimental-features = nix-command flakes\"\n");
     }
-    for (key, value) in &options.extra_env {
+    for (key, value) in effective_extra_env {
         writeln!(workflow, "      {key}: \"{}\"", yaml_double_quote(value)).expect("write");
     }
     workflow.push_str("    steps:\n");
@@ -2012,6 +2058,9 @@ pub(crate) fn nix_build_matrix_file_with_k8s_profile(
         k8s_profile::push_k8s_checkout_step(&mut workflow, checkout_version);
     } else {
         push_checkout_step_with_version(&mut workflow, platform, checkout_version);
+    }
+    if let Some(jobs) = &hosted_jobs_clamp {
+        k8s_profile::push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
     }
     if k8s.is_some() {
         k8s_profile::push_k8s_nix_setup_steps(
@@ -3241,7 +3290,11 @@ fn python_ci_workflow(
     workflow.push_str("    runs-on: ");
     if let Some(k8s) = k8s {
         let has_secrets = !options.required_secrets.is_empty()
-            || k8s_profile::env_references_secrets(&options.extra_env);
+            || k8s_profile::env_references_secrets(&options.extra_env)
+            || options
+                .extra_setup
+                .iter()
+                .any(|s| k8s_profile::text_references_secrets(s));
         workflow.push_str(&k8s_profile::cpu_runs_on_expr(
             k8s_profile::hosted_ubuntu_fallback(runner),
             k8s.allow_public_k8s_pool,
@@ -3251,13 +3304,17 @@ fn python_ci_workflow(
         workflow.push_str(&runs_on(runner));
     }
     workflow.push('\n');
-    push_job_env(
-        &mut workflow,
-        platform,
-        Runtime::Nix,
-        &options.extra_env,
-        false,
-    );
+    let mut hosted_jobs_clamp: Option<String> = None;
+    let filtered_env: Vec<(String, String)>;
+    let job_env = if k8s.is_some() {
+        let (remaining, clamp) = k8s_profile::partition_hosted_cargo_jobs_clamp(&options.extra_env);
+        hosted_jobs_clamp = clamp;
+        filtered_env = remaining;
+        &filtered_env[..]
+    } else {
+        &options.extra_env[..]
+    };
+    push_job_env(&mut workflow, platform, Runtime::Nix, job_env, false);
     workflow.push_str("    steps:\n");
     if k8s.is_some() {
         k8s_profile::push_k8s_checkout_step(
@@ -3266,6 +3323,9 @@ fn python_ci_workflow(
         );
     } else {
         push_checkout_step(&mut workflow, platform, runner);
+    }
+    if let Some(jobs) = &hosted_jobs_clamp {
+        k8s_profile::push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
     }
     push_required_env_step(&mut workflow, &options.required_env);
     if k8s.is_some() {
@@ -3552,15 +3612,38 @@ fn ci_workflow_single_job(
     workflow.push_str("  test:\n");
     push_member_job_name(&mut workflow, package, options, "test");
     push_docs_gate_keys(&mut workflow, platform, &[]);
+    let legacy_docker_primary = options
+        .check_command
+        .as_deref()
+        .is_some_and(k8s_profile::is_legacy_docker_command)
+        || options
+            .extra_setup
+            .iter()
+            .any(|s| k8s_profile::is_legacy_docker_command(s));
+    let job_k8s = if legacy_docker_primary { None } else { k8s };
+    let primary_needs_kvm = job_k8s.is_some()
+        && runtime == Runtime::Nix
+        && options.k8s_kvm_primary
+        && options.flake_check_command() == Some("nix flake check");
     workflow.push_str("    runs-on: ");
-    if let Some(k8s) = k8s {
-        let has_secrets = !options.required_secrets.is_empty()
-            || k8s_profile::env_references_secrets(&options.extra_env);
-        workflow.push_str(&k8s_profile::cpu_runs_on_expr(
-            k8s_profile::hosted_ubuntu_fallback(&runners.ci),
-            k8s.allow_public_k8s_pool,
-            has_secrets,
-        ));
+    if let Some(job_k8s) = job_k8s {
+        let fallback = k8s_profile::hosted_ubuntu_fallback(&runners.ci);
+        if primary_needs_kvm {
+            workflow.push_str(&k8s_profile::kvm_runs_on_expr(fallback));
+        } else {
+            let has_secrets = !options.required_secrets.is_empty()
+                || k8s_profile::env_references_secrets(&options.extra_env)
+                || options
+                    .extra_setup
+                    .iter()
+                    .chain(options.check_command.iter())
+                    .any(|s| k8s_profile::text_references_secrets(s));
+            workflow.push_str(&k8s_profile::cpu_runs_on_expr(
+                fallback,
+                job_k8s.allow_public_k8s_pool,
+                has_secrets,
+            ));
+        }
     } else {
         workflow.push_str(&runs_on(&runners.ci));
     }
@@ -3568,19 +3651,10 @@ fn ci_workflow_single_job(
     push_container(&mut workflow, platform, runtime, package);
     let mut hosted_jobs_clamp: Option<String> = None;
     let filtered_env: Vec<(String, String)>;
-    let job_env = if k8s.is_some() {
-        filtered_env = options
-            .extra_env
-            .iter()
-            .filter_map(|(k, v)| {
-                if k8s_profile::is_hosted_cargo_jobs_clamp(k, v) {
-                    hosted_jobs_clamp = Some(v.clone());
-                    None
-                } else {
-                    Some((k.clone(), v.clone()))
-                }
-            })
-            .collect();
+    let job_env = if job_k8s.is_some() {
+        let (remaining, clamp) = k8s_profile::partition_hosted_cargo_jobs_clamp(&options.extra_env);
+        hosted_jobs_clamp = clamp;
+        filtered_env = remaining;
         &filtered_env[..]
     } else {
         &options.extra_env[..]
@@ -3595,19 +3669,22 @@ fn ci_workflow_single_job(
     } else {
         push_checkout_step(&mut workflow, platform, &runners.ci);
     }
+    if let Some(jobs) = &hosted_jobs_clamp {
+        k8s_profile::push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
+    }
     push_required_env_step(&mut workflow, &options.required_env);
 
     match runtime {
         Runtime::Nix => {
-            if k8s.is_some() {
+            if job_k8s.is_some() {
                 k8s_profile::push_k8s_nix_setup_steps(
                     &mut workflow,
                     &options.ci_nix_substituters,
                     &options.ci_nix_trusted_public_keys,
                     options.nix_setup_action_ref.as_ref(),
                 );
-                if let Some(jobs) = &hosted_jobs_clamp {
-                    k8s_profile::push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
+                if primary_needs_kvm {
+                    k8s_profile::push_k8s_kvm_steps(&mut workflow, false, false);
                 }
             } else {
                 push_install_nix_step_with_cache(
@@ -3620,7 +3697,7 @@ fn ci_workflow_single_job(
             }
             push_nix_cargo_cache_steps(&mut workflow, platform, &runners.ci, options, "test");
             push_nix_cargo_bin_path_step(&mut workflow);
-            if k8s.is_some() {
+            if job_k8s.is_some() {
                 consolidation::push_k8s_extra_setup_steps(&mut workflow, &options.extra_setup);
             } else {
                 push_extra_setup_steps(&mut workflow, &options.extra_setup);
@@ -3696,7 +3773,7 @@ fn ci_workflow_single_job(
         }
     }
 
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         let suffix = if options.package_scoped {
             package.name.as_str()
         } else {
@@ -4286,8 +4363,9 @@ fn push_required_gate_jobs(
         let gate_env_vec: Vec<(String, String)> = gate_env.into_iter().collect();
         let k8s = options.k8s_profile_context();
         let gate_legacy_docker = k8s_profile::is_legacy_docker_command(&gate.run);
-        let gate_has_secrets =
-            gate.secret.is_some() || k8s_profile::env_references_secrets(&gate_env_vec);
+        let gate_has_secrets = gate.secret.is_some()
+            || k8s_profile::env_references_secrets(&gate_env_vec)
+            || k8s_profile::text_references_secrets(&gate.run);
         workflow.push_str("    runs-on: ");
         if let Some(k8s) = k8s
             && !gate_legacy_docker
@@ -4317,17 +4395,9 @@ fn push_required_gate_jobs(
         let mut hosted_jobs_clamp: Option<String> = None;
         let filtered_gate_env: Vec<(String, String)>;
         let effective_gate_env = if gate_k8s_nix {
-            filtered_gate_env = gate_env_vec
-                .iter()
-                .filter_map(|(k, v)| {
-                    if k8s_profile::is_hosted_cargo_jobs_clamp(k, v) {
-                        hosted_jobs_clamp = Some(v.clone());
-                        None
-                    } else {
-                        Some((k.clone(), v.clone()))
-                    }
-                })
-                .collect();
+            let (remaining, clamp) = k8s_profile::partition_hosted_cargo_jobs_clamp(&gate_env_vec);
+            hosted_jobs_clamp = clamp;
+            filtered_gate_env = remaining;
             &filtered_gate_env[..]
         } else {
             &gate_env_vec[..]
@@ -4344,6 +4414,9 @@ fn push_required_gate_jobs(
         } else {
             push_checkout_step(workflow, platform, &runners.ci);
         }
+        if let Some(jobs) = &hosted_jobs_clamp {
+            k8s_profile::push_hosted_cargo_jobs_clamp_step(workflow, jobs);
+        }
         if gate_k8s_nix {
             k8s_profile::push_k8s_nix_setup_steps(
                 workflow,
@@ -4351,9 +4424,6 @@ fn push_required_gate_jobs(
                 &options.ci_nix_trusted_public_keys,
                 options.nix_setup_action_ref.as_ref(),
             );
-            if let Some(jobs) = &hosted_jobs_clamp {
-                k8s_profile::push_hosted_cargo_jobs_clamp_step(workflow, jobs);
-            }
         } else {
             push_gate_setup(
                 workflow,

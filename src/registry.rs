@@ -1487,6 +1487,7 @@ fn infer_expected_primary_ci_files(
             &config.ci.push_branches,
             config.ci.nix_setup_action_ref.as_ref(),
             config.ci.k8s_profile_context(),
+            ci::k8s_profile::config_requires_primary_kvm(&config.ci),
         )?;
         let mut files = if config.ci.nix_build.only {
             Vec::new()
@@ -1610,6 +1611,7 @@ fn infer_expected_primary_ci_files(
     let mut options =
         resolved.ci_options(&config, resolved.with_artifacts, resolved.omnix_ref.clone());
     crate::ci_resolution::apply_cargo_metadata(&mut options, &metadata)?;
+    options.partial_workspace_selection = packages.len() < metadata.workspace_members.len();
     let self_check_runner_override = single_runner_label(&runners.ci);
     let self_check_windows_runner_override = runners.windows.as_ref().and_then(single_runner_label);
     let self_check = ci::SelfCheckOptions {

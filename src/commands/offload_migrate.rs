@@ -115,6 +115,12 @@ impl OffloadMigratePlan {
             .any(|f| f.rule_id == "envrc.ambiguous-shell-control-flow")
     }
 
+    pub fn has_symlink_boundary_refusal(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|f| f.rule_id == "offload.symlink-boundary")
+    }
+
     pub fn has_manual_review(&self) -> bool {
         self.findings
             .iter()
@@ -192,6 +198,13 @@ pub fn run(command: &OffloadMigrateCommand) -> Result<()> {
             )
             .into());
         }
+        if plan.has_symlink_boundary_refusal() {
+            return Err(OffloadMigrateExit::new(
+                1,
+                "offload migrate refused symlinked path escaping repository boundary",
+            )
+            .into());
+        }
         if plan.has_pending_edits() {
             return Err(OffloadMigrateExit::new(
                 1,
@@ -247,6 +260,75 @@ fn print_human_summary(plan: &OffloadMigratePlan, applied: bool) {
 
 /// Plan offload hygiene migrations for a single Git repository without writing
 /// any files.
+enum RepoTargetFile {
+    Missing,
+    SymlinkRefused,
+    Regular(PathBuf),
+}
+
+/// Verify that every component of `relative_path` under `repo_root` is a
+/// non-symlink directory/regular file whose canonical path stays strictly
+/// inside `canonicalize(repo_root)`.
+fn inspect_repo_contained_file(repo_root: &Path, relative_path: &Path) -> Result<RepoTargetFile> {
+    let canonical_root = fs::canonicalize(repo_root)
+        .with_context(|| format!("canonicalizing repo root {}", repo_root.display()))?;
+    let mut cursor = repo_root.to_path_buf();
+    for component in relative_path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                cursor.push(part);
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Ok(RepoTargetFile::SymlinkRefused);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(RepoTargetFile::Missing);
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("inspecting metadata for {}", cursor.display())
+                        });
+                    }
+                }
+            }
+            _ => {
+                return Ok(RepoTargetFile::SymlinkRefused);
+            }
+        }
+    }
+    let meta = fs::symlink_metadata(&cursor)
+        .with_context(|| format!("inspecting metadata for {}", cursor.display()))?;
+    if !meta.file_type().is_file() {
+        return Ok(RepoTargetFile::Missing);
+    }
+    let canonical_target = fs::canonicalize(&cursor)
+        .with_context(|| format!("canonicalizing target {}", cursor.display()))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Ok(RepoTargetFile::SymlinkRefused);
+    }
+    Ok(RepoTargetFile::Regular(canonical_target))
+}
+
+fn ensure_repo_contained_regular_file(repo_root: &Path, relative_path: &Path) -> Result<PathBuf> {
+    match inspect_repo_contained_file(repo_root, relative_path)? {
+        RepoTargetFile::Regular(path) => Ok(path),
+        RepoTargetFile::SymlinkRefused => bail!(
+            "refusing to edit {}: target or parent directory is a symlink or escapes repository root {}",
+            relative_path.display(),
+            repo_root.display()
+        ),
+        RepoTargetFile::Missing => bail!(
+            "target file {} no longer exists inside {}",
+            relative_path.display(),
+            repo_root.display()
+        ),
+    }
+}
+
+/// Plan offload hygiene migrations for a single Git repository without writing
+/// any files.
 pub fn plan_offload_migration(
     repo_path: &Path,
     allow_host_policy_retirement: bool,
@@ -257,41 +339,90 @@ pub fn plan_offload_migration(
     let mut edits = Vec::new();
     let mut findings = Vec::new();
 
+    // Inspect flake.nix first (also informs Harbor replacement verification for .cargo/config).
+    let flake_rel = PathBuf::from("flake.nix");
+    let flake_content = match inspect_repo_contained_file(&repo_root, &flake_rel)? {
+        RepoTargetFile::Regular(path) => {
+            Some(fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?)
+        }
+        RepoTargetFile::SymlinkRefused => {
+            findings.push(MigrationFinding {
+                relative_path: flake_rel.clone(),
+                rule_id: "offload.symlink-boundary".to_owned(),
+                status: FindingStatus::ManualReviewRequired,
+                line: None,
+                message:
+                    "refusing automatic edit: flake.nix is a symlink or escapes repository root"
+                        .to_owned(),
+            });
+            None
+        }
+        RepoTargetFile::Missing => None,
+    };
+    let cargo_policy =
+        detect_cargo_replacement_policy(flake_content.as_deref(), allow_host_policy_retirement);
+
     // (a) & (b): .envrc hygiene
     let envrc_rel = PathBuf::from(".envrc");
-    let envrc_path = repo_root.join(&envrc_rel);
-    if envrc_path.is_file() {
-        let content = fs::read_to_string(&envrc_path)
-            .with_context(|| format!("reading {}", envrc_path.display()))?;
-        plan_envrc_migration(
-            &envrc_rel,
-            &content,
-            allow_host_policy_retirement,
-            &mut edits,
-            &mut findings,
-        )?;
+    match inspect_repo_contained_file(&repo_root, &envrc_rel)? {
+        RepoTargetFile::Regular(path) => {
+            let content =
+                fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            plan_envrc_migration(
+                &envrc_rel,
+                &content,
+                allow_host_policy_retirement,
+                &mut edits,
+                &mut findings,
+            )?;
+        }
+        RepoTargetFile::SymlinkRefused => {
+            findings.push(MigrationFinding {
+                relative_path: envrc_rel,
+                rule_id: "offload.symlink-boundary".to_owned(),
+                status: FindingStatus::ManualReviewRequired,
+                line: None,
+                message: "refusing automatic edit: .envrc is a symlink or escapes repository root"
+                    .to_owned(),
+            });
+        }
+        RepoTargetFile::Missing => {}
     }
 
     // (c): .cargo/config.toml or .cargo/config lossless deduplication
     for candidate in [".cargo/config.toml", ".cargo/config"] {
         let rel = PathBuf::from(candidate);
-        let full = repo_root.join(&rel);
-        if full.is_file() {
-            let content =
-                fs::read_to_string(&full).with_context(|| format!("reading {}", full.display()))?;
-            plan_cargo_config_migration(&rel, &content, &mut edits, &mut findings);
+        match inspect_repo_contained_file(&repo_root, &rel)? {
+            RepoTargetFile::Regular(path) => {
+                let content = fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                plan_cargo_config_migration(
+                    &rel,
+                    &content,
+                    &cargo_policy,
+                    &mut edits,
+                    &mut findings,
+                );
+            }
+            RepoTargetFile::SymlinkRefused => {
+                findings.push(MigrationFinding {
+                    relative_path: rel,
+                    rule_id: "offload.symlink-boundary".to_owned(),
+                    status: FindingStatus::ManualReviewRequired,
+                    line: None,
+                    message: "refusing automatic edit: Cargo config path or parent directory is a symlink or escapes repository root"
+                        .to_owned(),
+                });
+            }
+            RepoTargetFile::Missing => {}
         }
     }
 
     // (d): flake.nix stale nixConfig cache keys
-    let flake_rel = PathBuf::from("flake.nix");
-    let flake_path = repo_root.join(&flake_rel);
-    if flake_path.is_file() {
-        let content = fs::read_to_string(&flake_path)
-            .with_context(|| format!("reading {}", flake_path.display()))?;
+    if let Some(content) = &flake_content {
         plan_flake_nix_config_migration(
             &flake_rel,
-            &content,
+            content,
             allow_host_policy_retirement,
             &mut edits,
             &mut findings,
@@ -309,7 +440,8 @@ pub fn plan_offload_migration(
 
 /// Apply all digest-bound hunks in a migration plan after verifying that the
 /// Git working tree is clean, no ambiguous shell control flow blocks the plan,
-/// and every target file still matches its planned `before_sha256` digest.
+/// every target stays inside the repository root without symlinks, and every
+/// target file still matches its planned `before_sha256` digest.
 pub fn apply_offload_migration(plan: &OffloadMigratePlan) -> Result<()> {
     if plan.dirty_working_tree || git_working_tree_is_dirty(&plan.repo_root)? {
         bail!(
@@ -322,10 +454,16 @@ pub fn apply_offload_migration(plan: &OffloadMigratePlan) -> Result<()> {
             "refusing offload migrate --apply: ambiguous shell control flow detected in .envrc (manual-review-required)"
         );
     }
+    if plan.has_symlink_boundary_refusal() {
+        bail!(
+            "refusing offload migrate --apply: symlinked path crosses or risks escaping repository boundary"
+        );
+    }
 
-    // Verify all digests before mutating any file (fail-closed preflight).
+    // Verify containment (no symlink escape) and all digests before mutating any file.
+    let mut resolved_targets = Vec::with_capacity(plan.edits.len());
     for edit in &plan.edits {
-        let full = plan.repo_root.join(&edit.relative_path);
+        let full = ensure_repo_contained_regular_file(&plan.repo_root, &edit.relative_path)?;
         let current = fs::read_to_string(&full)
             .with_context(|| format!("reading {} for digest verification", full.display()))?;
         let current_sha = sha256_hex(current.as_bytes());
@@ -336,11 +474,11 @@ pub fn apply_offload_migration(plan: &OffloadMigratePlan) -> Result<()> {
             edit.before_sha256,
             current_sha
         );
+        resolved_targets.push(full);
     }
 
     // Apply atomically via sibling temp file + rename.
-    for edit in &plan.edits {
-        let full = plan.repo_root.join(&edit.relative_path);
+    for (edit, full) in plan.edits.iter().zip(resolved_targets) {
         let parent = full
             .parent()
             .ok_or_else(|| anyhow!("target path {} has no parent directory", full.display()))?;
@@ -357,7 +495,6 @@ pub fn apply_offload_migration(plan: &OffloadMigratePlan) -> Result<()> {
 
     Ok(())
 }
-
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -554,16 +691,92 @@ fn strip_inline_min_free_zero_prefix(line: &str) -> Option<String> {
     }
 }
 
-fn is_hardcoded_rust_default_store_line(trimmed: &str) -> bool {
-    let contains_store_rust = trimmed.contains("/nix/store/") && trimmed.contains("-rust-default-");
-    contains_store_rust
-        && (trimmed.starts_with("PATH_add ")
-            || trimmed.starts_with("export PATH=")
-            || trimmed.starts_with("PATH=")
-            || trimmed.starts_with("export RUSTC=")
-            || trimmed.starts_with("RUSTC=")
-            || trimmed.starts_with("export RUSTDOC=")
-            || trimmed.starts_with("RUSTDOC="))
+enum RustStoreLineAction {
+    None,
+    DeleteLine,
+    RewriteLine(String),
+    ManualReview(&'static str),
+}
+
+fn is_rust_default_store_segment(segment: &str) -> bool {
+    let clean = segment.trim_matches(['"', '\'']);
+    clean.starts_with("/nix/store/") && clean.contains("-rust-default-")
+}
+
+fn classify_rust_default_store_line(raw_line: &str, code_trimmed: &str) -> RustStoreLineAction {
+    if !(code_trimmed.contains("/nix/store/") && code_trimmed.contains("-rust-default-")) {
+        return RustStoreLineAction::None;
+    }
+    if let Some(rest) = code_trimmed.strip_prefix("PATH_add ") {
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        if args.len() == 1 && is_rust_default_store_segment(args[0]) {
+            return RustStoreLineAction::DeleteLine;
+        }
+        return RustStoreLineAction::ManualReview(
+            "PATH_add contains both hardcoded rust-default store path and additional entries; review manually",
+        );
+    }
+    let normalized = code_trimmed
+        .strip_prefix("export ")
+        .unwrap_or(code_trimmed)
+        .trim();
+    if normalized.starts_with("RUSTC=") || normalized.starts_with("RUSTDOC=") {
+        return RustStoreLineAction::DeleteLine;
+    }
+    if let Some(rhs) = normalized.strip_prefix("PATH=") {
+        let rhs = rhs.trim();
+        if rhs.contains("$(") || rhs.contains('`') {
+            return RustStoreLineAction::ManualReview(
+                "PATH assignment with hardcoded rust-default store path uses command substitution; review manually",
+            );
+        }
+        let (quote, inner) = if let Some(s) =
+            rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
+            ("\"", s)
+        } else if let Some(s) = rhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            ("'", s)
+        } else if !rhs.contains(['"', '\'', ' ', '\t']) {
+            ("", rhs)
+        } else {
+            return RustStoreLineAction::ManualReview(
+                "PATH assignment with hardcoded rust-default store path uses complex quoting; review manually",
+            );
+        };
+        let segments: Vec<&str> = inner.split(':').collect();
+        let mut removed_any = false;
+        let mut kept: Vec<&str> = Vec::new();
+        for seg in segments {
+            if is_rust_default_store_segment(seg) {
+                removed_any = true;
+            } else {
+                kept.push(seg);
+            }
+        }
+        if !removed_any {
+            return RustStoreLineAction::ManualReview(
+                "PATH assignment references rust-default store path in non-standard form; review manually",
+            );
+        }
+        let only_path_ref = kept
+            .iter()
+            .all(|seg| seg.is_empty() || *seg == "$PATH" || *seg == "${PATH}");
+        if only_path_ref {
+            return RustStoreLineAction::DeleteLine;
+        }
+        let indent_len = raw_line.len() - raw_line.trim_start().len();
+        let indent = &raw_line[..indent_len];
+        let export_prefix = if code_trimmed.starts_with("export ") {
+            "export "
+        } else {
+            ""
+        };
+        let new_value = kept.join(":");
+        return RustStoreLineAction::RewriteLine(format!(
+            "{indent}{export_prefix}PATH={quote}{new_value}{quote}"
+        ));
+    }
+    RustStoreLineAction::None
 }
 
 fn is_rustc_wrapper_empty_line(trimmed: &str) -> bool {
@@ -577,6 +790,37 @@ fn is_rustc_wrapper_empty_line(trimmed: &str) -> bool {
             | "RUSTC_WORKSPACE_WRAPPER=''"
             | "RUSTC_WORKSPACE_WRAPPER="
     )
+}
+
+/// Strip tree-sitter-bash `comment` node byte spans from `content` while
+/// preserving line boundaries so matchers inspect only executable shell syntax.
+fn strip_bash_comments_preserving_lines(content: &str, root: tree_sitter::Node<'_>) -> String {
+    let mut comment_ranges: Vec<Range<usize>> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "comment" {
+            comment_ranges.push(node.byte_range());
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    if comment_ranges.is_empty() {
+        return content.to_owned();
+    }
+    comment_ranges.sort_by_key(|r| r.start);
+    let mut masked = content.as_bytes().to_vec();
+    for range in comment_ranges {
+        let end = range.end.min(masked.len());
+        for byte in &mut masked[range.start..end] {
+            if *byte != b'\n' && *byte != b'\r' {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(masked).unwrap_or_else(|_| content.to_owned())
 }
 
 fn plan_envrc_migration(
@@ -606,29 +850,16 @@ fn plan_envrc_migration(
         return Ok(());
     }
 
-    // Complex custom shells (`use_flake_isolated`, `--impure`, custom
-    // `CARGO_HOME` / `XDG_CACHE_HOME`) are always kept untouched and flagged as
-    // `manual-review-required`.
-    let complex_reasons = detect_complex_custom_shell(content);
-    if !complex_reasons.is_empty() {
-        for (line_no, reason) in complex_reasons {
-            findings.push(MigrationFinding {
-                relative_path: relative_path.to_path_buf(),
-                rule_id: "envrc.complex-custom-shell".to_owned(),
-                status: FindingStatus::ManualReviewRequired,
-                line: Some(line_no),
-                message: format!("complex custom .envrc uses {reason}; leaving untouched"),
-            });
-        }
-        return Ok(());
-    }
+    let code_only = strip_bash_comments_preserving_lines(content, root);
 
-    // Walk the entire AST for ambiguous shell control flow / lists / pipelines
-    // wrapping migration targets (catching both top-level and nested nodes).
+    // Run BOTH ambiguous control-flow AST check and complex custom shell check
+    // before returning so complex-shell detection can never hide mandatory
+    // control-flow refusal across the rest of the repository.
+    let mut has_ambiguous_cf = false;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if CONTROL_FLOW_KINDS.contains(&node.kind()) {
-            let slice = &content[node.byte_range()];
+            let slice = &code_only[node.byte_range()];
             if contains_migration_target_token(slice) {
                 findings.push(MigrationFinding {
                     relative_path: relative_path.to_path_buf(),
@@ -640,7 +871,8 @@ fn plan_envrc_migration(
                         node.kind()
                     ),
                 });
-                return Ok(());
+                has_ambiguous_cf = true;
+                break;
             }
         }
         let mut cursor = node.walk();
@@ -649,21 +881,57 @@ fn plan_envrc_migration(
         }
     }
 
-    // Line-level safe rewrite over top-level simple commands.
-    let has_hardcoded_rust_store = content
-        .lines()
-        .any(|line| is_hardcoded_rust_default_store_line(line.trim()));
+    // Complex custom shells (`use_flake_isolated`, `--impure`, custom
+    // `CARGO_HOME` / `XDG_CACHE_HOME`) are always kept untouched and flagged as
+    // `manual-review-required`.
+    let complex_reasons = detect_complex_custom_shell(&code_only);
+    for (line_no, reason) in &complex_reasons {
+        findings.push(MigrationFinding {
+            relative_path: relative_path.to_path_buf(),
+            rule_id: "envrc.complex-custom-shell".to_owned(),
+            status: FindingStatus::ManualReviewRequired,
+            line: Some(*line_no),
+            message: format!("complex custom .envrc uses {reason}; leaving untouched"),
+        });
+    }
+    if has_ambiguous_cf || !complex_reasons.is_empty() {
+        return Ok(());
+    }
+
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let code_lines: Vec<&str> = code_only.lines().collect();
+
+    // Only remove `watch_file ../nix-opencode-lsp/...` when a redundant
+    // `use flake ...#opencode-lsp` line is also being retired and no kept
+    // `use flake` directive still overrides `nix-opencode-lsp`.
+    let has_redundant_lsp_use_flake = code_lines
+        .iter()
+        .any(|line| is_opencode_lsp_use_flake(line.trim()));
+    let has_kept_lsp_input_override = code_lines.iter().any(|line| {
+        let trimmed = line.trim();
+        !is_opencode_lsp_use_flake(trimmed)
+            && trimmed.contains("nix-opencode-lsp")
+            && (trimmed.contains("use flake") || trimmed.contains("--override-input"))
+    });
+    let retire_lsp_watch = has_redundant_lsp_use_flake && !has_kept_lsp_input_override;
+
+    let has_hardcoded_rust_store = raw_lines.iter().zip(code_lines.iter()).any(|(raw, code)| {
+        !matches!(
+            classify_rust_default_store_line(raw, code.trim()),
+            RustStoreLineAction::None
+        )
+    });
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut hunks: Vec<DigestBoundHunk> = Vec::new();
     let mut changed = false;
 
-    for (idx, line) in content.lines().enumerate() {
+    for (idx, (&line, &code_line)) in raw_lines.iter().zip(code_lines.iter()).enumerate() {
         let line_no = idx + 1;
-        let trimmed = line.trim();
+        let code_trimmed = code_line.trim();
 
         // Rule (a): redundant opencode-lsp watch_file / use flake
-        if is_opencode_lsp_watch_file(trimmed) {
+        if retire_lsp_watch && is_opencode_lsp_watch_file(code_trimmed) {
             changed = true;
             hunks.push(DigestBoundHunk {
                 rule_id: "envrc.remove-opencode-lsp".to_owned(),
@@ -675,7 +943,9 @@ fn plan_envrc_migration(
             });
             continue;
         }
-        if let Some(rewritten) = strip_opencode_lsp_from_mixed_watch_file(line) {
+        if retire_lsp_watch
+            && let Some(rewritten) = strip_opencode_lsp_from_mixed_watch_file(code_line)
+        {
             changed = true;
             hunks.push(DigestBoundHunk {
                 rule_id: "envrc.remove-opencode-lsp".to_owned(),
@@ -688,7 +958,7 @@ fn plan_envrc_migration(
             out_lines.push(rewritten);
             continue;
         }
-        if is_opencode_lsp_use_flake(trimmed) {
+        if is_opencode_lsp_use_flake(code_trimmed) {
             changed = true;
             hunks.push(DigestBoundHunk {
                 rule_id: "envrc.remove-opencode-lsp".to_owned(),
@@ -702,7 +972,7 @@ fn plan_envrc_migration(
         }
 
         // Rule (b): host-starvation hacks (gated behind --allow-host-policy-retirement)
-        if is_standalone_min_free_zero(trimmed) {
+        if is_standalone_min_free_zero(code_trimmed) {
             if allow_host_policy_retirement {
                 changed = true;
                 hunks.push(DigestBoundHunk {
@@ -728,7 +998,9 @@ fn plan_envrc_migration(
             out_lines.push(line.to_owned());
             continue;
         }
-        if let Some(rewritten) = strip_inline_min_free_zero_prefix(line) {
+        if let Some(rewritten) = strip_inline_min_free_zero_prefix(line)
+            && strip_inline_min_free_zero_prefix(code_line).is_some()
+        {
             if allow_host_policy_retirement {
                 changed = true;
                 hunks.push(DigestBoundHunk {
@@ -754,15 +1026,76 @@ fn plan_envrc_migration(
             out_lines.push(line.to_owned());
             continue;
         }
-        if is_hardcoded_rust_default_store_line(trimmed)
-            || (has_hardcoded_rust_store && is_rustc_wrapper_empty_line(trimmed))
-        {
+        match classify_rust_default_store_line(line, code_trimmed) {
+            RustStoreLineAction::DeleteLine => {
+                if allow_host_policy_retirement {
+                    changed = true;
+                    hunks.push(DigestBoundHunk {
+                        rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
+                        description:
+                            "retire hardcoded /nix/store/...-rust-default-... starvation bypass"
+                                .to_owned(),
+                        start_line: line_no,
+                        end_line: line_no,
+                        before_sha256: sha256_hex(line.as_bytes()),
+                        after_sha256: sha256_hex(b""),
+                    });
+                    continue;
+                }
+                findings.push(MigrationFinding {
+                    relative_path: relative_path.to_path_buf(),
+                    rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
+                    status: FindingStatus::HostPolicyRetirementRequired,
+                    line: Some(line_no),
+                    message: "hardcoded /nix/store/...-rust-default-... hack requires --allow-host-policy-retirement to retire".to_owned(),
+                });
+                out_lines.push(line.to_owned());
+                continue;
+            }
+            RustStoreLineAction::RewriteLine(rewritten) => {
+                if allow_host_policy_retirement {
+                    changed = true;
+                    hunks.push(DigestBoundHunk {
+                        rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
+                        description: "strip hardcoded /nix/store/...-rust-default-... segment from PATH while preserving project PATH entries".to_owned(),
+                        start_line: line_no,
+                        end_line: line_no,
+                        before_sha256: sha256_hex(line.as_bytes()),
+                        after_sha256: sha256_hex(rewritten.as_bytes()),
+                    });
+                    out_lines.push(rewritten);
+                    continue;
+                }
+                findings.push(MigrationFinding {
+                    relative_path: relative_path.to_path_buf(),
+                    rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
+                    status: FindingStatus::HostPolicyRetirementRequired,
+                    line: Some(line_no),
+                    message: "hardcoded /nix/store/...-rust-default-... PATH segment requires --allow-host-policy-retirement to retire".to_owned(),
+                });
+                out_lines.push(line.to_owned());
+                continue;
+            }
+            RustStoreLineAction::ManualReview(reason) => {
+                findings.push(MigrationFinding {
+                    relative_path: relative_path.to_path_buf(),
+                    rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
+                    status: FindingStatus::ManualReviewRequired,
+                    line: Some(line_no),
+                    message: reason.to_owned(),
+                });
+                out_lines.push(line.to_owned());
+                continue;
+            }
+            RustStoreLineAction::None => {}
+        }
+        if has_hardcoded_rust_store && is_rustc_wrapper_empty_line(code_trimmed) {
             if allow_host_policy_retirement {
                 changed = true;
                 hunks.push(DigestBoundHunk {
                     rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
                     description:
-                        "retire hardcoded /nix/store/...-rust-default-... / RUSTC_WRAPPER=\"\" starvation bypass"
+                        "retire RUSTC_WRAPPER=\"\" starvation bypass paired with hardcoded rust store"
                             .to_owned(),
                     start_line: line_no,
                     end_line: line_no,
@@ -776,7 +1109,9 @@ fn plan_envrc_migration(
                 rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
                 status: FindingStatus::HostPolicyRetirementRequired,
                 line: Some(line_no),
-                message: "hardcoded /nix/store/...-rust-default-... or RUSTC_WRAPPER=\"\" hack requires --allow-host-policy-retirement to retire".to_owned(),
+                message:
+                    "RUSTC_WRAPPER=\"\" hack requires --allow-host-policy-retirement to retire"
+                        .to_owned(),
             });
             out_lines.push(line.to_owned());
             continue;
@@ -810,6 +1145,141 @@ fn plan_envrc_migration(
 
 const NATIVE_LINUX_TARGETS: &[&str] = &["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 
+#[derive(Debug, Clone, Default)]
+struct CargoReplacementPolicy {
+    harbor_dev_profile: bool,
+    harbor_native_linker_targets: BTreeSet<&'static str>,
+    host_jobs_policy: bool,
+}
+
+fn cast_nix_node<T: rnix::ast::AstNode>(node: rnix::SyntaxNode) -> Option<T> {
+    T::cast(node)
+}
+
+fn flake_references_harbor_rust(syntax: &rnix::SyntaxNode) -> bool {
+    let mut saw_harbor = false;
+    let mut saw_rust_builder = false;
+    for token in syntax.descendants_with_tokens() {
+        let Some(tok) = token.into_token() else {
+            continue;
+        };
+        if tok.kind() == rnix::SyntaxKind::TOKEN_COMMENT {
+            continue;
+        }
+        let text = tok.text();
+        if text.contains("harbor-rs")
+            || text.contains("harbor/components/rust")
+            || text.contains("harbor.git")
+            || text == "harbor"
+        {
+            saw_harbor = true;
+        }
+        if matches!(
+            text,
+            "mkToolchain" | "mkDevShell" | "mkRustDevShell" | "mkCargoConfig"
+        ) || text.contains("harbor-rs")
+            || text.contains("harbor/components/rust")
+        {
+            saw_rust_builder = true;
+        }
+        if saw_harbor && saw_rust_builder {
+            return true;
+        }
+    }
+    false
+}
+
+fn flake_attr_values(syntax: &rnix::SyntaxNode, attr_name: &str) -> Vec<Expr> {
+    let mut values = Vec::new();
+    for node in syntax.descendants() {
+        if let Some(binding) = cast_nix_node::<rnix::ast::AttrpathValue>(node)
+            && let Some(attrpath) = binding.attrpath()
+            && let Some(val) = binding.value()
+        {
+            let last_name = attrpath.attrs().last().map(|a| match a {
+                Attr::Ident(id) => id.to_string(),
+                Attr::Str(s) => s.to_string().trim_matches('"').to_owned(),
+                Attr::Dynamic(d) => d.to_string(),
+            });
+            if last_name.as_deref() == Some(attr_name) {
+                values.push(val);
+            }
+        }
+    }
+    values
+}
+
+fn flake_has_attr_value(syntax: &rnix::SyntaxNode, attr_name: &str, expected_value: &str) -> bool {
+    flake_attr_values(syntax, attr_name)
+        .into_iter()
+        .any(|val| val.to_string().trim() == expected_value)
+}
+
+fn detect_cargo_replacement_policy(
+    flake_content: Option<&str>,
+    allow_host_policy_retirement: bool,
+) -> CargoReplacementPolicy {
+    let mut policy = CargoReplacementPolicy {
+        harbor_dev_profile: false,
+        harbor_native_linker_targets: BTreeSet::new(),
+        host_jobs_policy: allow_host_policy_retirement,
+    };
+    let Some(content) = flake_content else {
+        return policy;
+    };
+    let parsed = rnix::Root::parse(content);
+    if !parsed.errors().is_empty() {
+        return policy;
+    }
+    let syntax = parsed.syntax();
+    if !flake_references_harbor_rust(&syntax) {
+        return policy;
+    }
+    if flake_has_attr_value(&syntax, "cargoConfig", "null") {
+        return policy;
+    }
+    let dev_profile_disabled = flake_has_attr_value(&syntax, "enableDevProfileOpts", "false");
+    policy.harbor_dev_profile = !dev_profile_disabled;
+
+    let linker_disabled = flake_has_attr_value(&syntax, "enableMold", "false")
+        || flake_has_attr_value(&syntax, "useMold", "false")
+        || flake_has_attr_value(&syntax, "linker", "\"default\"")
+        || flake_has_attr_value(&syntax, "linker", "\"gcc\"");
+    if !linker_disabled {
+        let mut allowed_targets: BTreeSet<&'static str> =
+            NATIVE_LINUX_TARGETS.iter().copied().collect();
+        if flake_has_attr_value(&syntax, "enableMold", "null") {
+            allowed_targets.remove("x86_64-unknown-linux-gnu");
+        }
+        let cross_target_exprs = flake_attr_values(&syntax, "crossTargets");
+        if !cross_target_exprs.is_empty() {
+            for expr in cross_target_exprs {
+                if let Expr::List(list) = expr {
+                    let mut list_targets = BTreeSet::new();
+                    let mut all_literal = true;
+                    for item in list.items() {
+                        if let Some(s) = nix_string_literal(&item) {
+                            list_targets.insert(s);
+                        } else {
+                            all_literal = false;
+                            break;
+                        }
+                    }
+                    if all_literal {
+                        allowed_targets.retain(|t| list_targets.contains(*t));
+                    } else {
+                        allowed_targets.clear();
+                    }
+                } else {
+                    allowed_targets.clear();
+                }
+            }
+        }
+        policy.harbor_native_linker_targets = allowed_targets;
+    }
+    policy
+}
+
 fn table_is_effectively_empty(table: &dyn TableLike) -> bool {
     table.is_empty()
 }
@@ -817,6 +1287,7 @@ fn table_is_effectively_empty(table: &dyn TableLike) -> bool {
 fn plan_cargo_config_migration(
     relative_path: &Path,
     content: &str,
+    policy: &CargoReplacementPolicy,
     edits: &mut Vec<FileMigrationPlan>,
     findings: &mut Vec<MigrationFinding>,
 ) {
@@ -833,8 +1304,10 @@ fn plan_cargo_config_migration(
 
     let mut hunks = Vec::new();
 
-    // 1. Deduplicate Harbor-managed [profile.dev] and [profile.dev.package."*"] stanzas.
+    // 1. Deduplicate Harbor-managed [profile.dev] and [profile.dev.package."*"]
+    //    stanzas ONLY when Harbor dev-profile replacement is verified in flake.nix.
     let mut profile_dev_removed = false;
+    let mut profile_dev_unverified = false;
     if let Some(profile_item) = doc.get_mut("profile")
         && let Some(profile_table) = profile_item.as_table_like_mut()
     {
@@ -842,12 +1315,20 @@ fn plan_cargo_config_migration(
             && let Some(dev_table) = dev_item.as_table_like_mut()
         {
             if dev_table.get("debug").and_then(Item::as_str) == Some("line-tables-only") {
-                dev_table.remove("debug");
-                profile_dev_removed = true;
+                if policy.harbor_dev_profile {
+                    dev_table.remove("debug");
+                    profile_dev_removed = true;
+                } else {
+                    profile_dev_unverified = true;
+                }
             }
             if dev_table.get("split-debuginfo").and_then(Item::as_str) == Some("unpacked") {
-                dev_table.remove("split-debuginfo");
-                profile_dev_removed = true;
+                if policy.harbor_dev_profile {
+                    dev_table.remove("split-debuginfo");
+                    profile_dev_removed = true;
+                } else {
+                    profile_dev_unverified = true;
+                }
             }
             if let Some(pkg_item) = dev_table.get_mut("package")
                 && let Some(pkg_table) = pkg_item.as_table_like_mut()
@@ -856,8 +1337,12 @@ fn plan_cargo_config_migration(
                     && let Some(wild_table) = wild_item.as_table_like_mut()
                 {
                     if wild_table.get("debug").and_then(Item::as_bool) == Some(false) {
-                        wild_table.remove("debug");
-                        profile_dev_removed = true;
+                        if policy.harbor_dev_profile {
+                            wild_table.remove("debug");
+                            profile_dev_removed = true;
+                        } else {
+                            profile_dev_unverified = true;
+                        }
                     }
                     if table_is_effectively_empty(wild_table) {
                         pkg_table.remove("*");
@@ -886,18 +1371,32 @@ fn plan_cargo_config_migration(
             before_sha256: sha256_hex(content.as_bytes()),
             after_sha256: String::new(),
         });
+    } else if profile_dev_unverified {
+        findings.push(MigrationFinding {
+            relative_path: relative_path.to_path_buf(),
+            rule_id: "cargo-config.dedup-profile-dev".to_owned(),
+            status: FindingStatus::ManualReviewRequired,
+            line: None,
+            message: "[profile.dev] dev-profile stanza kept because Harbor dev-profile replacement is not verified in flake.nix".to_owned(),
+        });
     }
 
-    // 2. Remove recognized [build].jobs = 2 | 8 clamps.
+    // 2. Remove recognized [build].jobs = 2 | 8 clamps ONLY when host bounded
+    //    defaults are confirmed (--allow-host-policy-retirement).
     let mut jobs_removed: Option<i64> = None;
+    let mut jobs_unverified: Option<i64> = None;
     if let Some(build_item) = doc.get_mut("build")
         && let Some(build_table) = build_item.as_table_like_mut()
     {
         if let Some(jobs) = build_table.get("jobs").and_then(Item::as_integer)
             && matches!(jobs, 2 | 8)
         {
-            build_table.remove("jobs");
-            jobs_removed = Some(jobs);
+            if policy.host_jobs_policy {
+                build_table.remove("jobs");
+                jobs_removed = Some(jobs);
+            } else {
+                jobs_unverified = Some(jobs);
+            }
         }
         if table_is_effectively_empty(build_table) {
             doc.remove("build");
@@ -907,19 +1406,30 @@ fn plan_cargo_config_migration(
         hunks.push(DigestBoundHunk {
             rule_id: "cargo-config.remove-build-jobs-clamp".to_owned(),
             description: format!(
-                "remove recognized [build].jobs = {jobs} clamp superseded by host/Harbor defaults"
+                "remove recognized [build].jobs = {jobs} clamp superseded by host bounded defaults"
             ),
             start_line: 1,
             end_line: content.lines().count().max(1),
             before_sha256: sha256_hex(content.as_bytes()),
             after_sha256: String::new(),
         });
+    } else if let Some(jobs) = jobs_unverified {
+        findings.push(MigrationFinding {
+            relative_path: relative_path.to_path_buf(),
+            rule_id: "cargo-config.remove-build-jobs-clamp".to_owned(),
+            status: FindingStatus::HostPolicyRetirementRequired,
+            line: None,
+            message: format!(
+                "[build].jobs = {jobs} clamp requires --allow-host-policy-retirement to confirm host bounded defaults"
+            ),
+        });
     }
 
-    // 3. Remove native Linux `linker = "gcc"` clamp while preserving ALL
-    //    semantic rustflags, WASM/Thumb/MSVC/Darwin/Android targets, aliases,
-    //    and [patch.crates-io].
+    // 3. Remove native Linux `linker = "gcc"` clamp ONLY when Harbor clang/mold
+    //    linker replacement is verified in flake.nix; preserve ALL semantic
+    //    rustflags, WASM/Thumb/MSVC/Darwin/Android/cfg targets, aliases, and [patch.crates-io].
     let mut removed_linker_targets = Vec::new();
+    let mut unverified_linker_targets = Vec::new();
     if let Some(target_item) = doc.get_mut("target")
         && let Some(target_table) = target_item.as_table_like_mut()
     {
@@ -933,8 +1443,12 @@ fn plan_cargo_config_migration(
                 && let Some(entry_table) = entry_item.as_table_like_mut()
             {
                 if entry_table.get("linker").and_then(Item::as_str) == Some("gcc") {
-                    entry_table.remove("linker");
-                    removed_linker_targets.push(key.clone());
+                    if policy.harbor_native_linker_targets.contains(key.as_str()) {
+                        entry_table.remove("linker");
+                        removed_linker_targets.push(key.clone());
+                    } else {
+                        unverified_linker_targets.push(key.clone());
+                    }
                 }
                 if table_is_effectively_empty(entry_table) {
                     target_table.remove(&key);
@@ -955,6 +1469,17 @@ fn plan_cargo_config_migration(
             end_line: content.lines().count().max(1),
             before_sha256: sha256_hex(content.as_bytes()),
             after_sha256: String::new(),
+        });
+    }
+    for target in unverified_linker_targets {
+        findings.push(MigrationFinding {
+            relative_path: relative_path.to_path_buf(),
+            rule_id: "cargo-config.remove-native-gcc-linker".to_owned(),
+            status: FindingStatus::ManualReviewRequired,
+            line: None,
+            message: format!(
+                "[target.{target}].linker = \"gcc\" kept because Harbor clang/mold replacement is not verified in flake.nix"
+            ),
         });
     }
 
@@ -1043,8 +1568,16 @@ const STALE_CACHE_ATTRS: &[&str] = &[
     "trusted-public-keys",
 ];
 
-fn is_stale_substituter(value: &str) -> bool {
+/// Current authoritative key from `harbor-macos-sdk-pin/flake.nix#attic.publicKey`.
+/// Never flagged as stale when already rotated to the active pin.
+const CURRENT_HARBOR_MACOS_SDK_KEY: &str =
+    "harbor-macos-sdk:MLRX9qZASKwDh48UWON67cvYxfEbqvjfIZQmGwt1v1E=";
+
+fn is_stale_substituter(value: &str, has_current_macos_sdk_key: bool) -> bool {
     let trimmed = value.trim_end_matches('/');
+    if trimmed == "https://attic.candee.baby/harbor-macos-sdk" && has_current_macos_sdk_key {
+        return false;
+    }
     matches!(
         trimmed,
         "https://attic.candee.baby/harbor-macos-sdk"
@@ -1057,12 +1590,14 @@ fn is_stale_substituter(value: &str) -> bool {
 }
 
 fn is_stale_trusted_public_key(value: &str) -> bool {
+    if value == CURRENT_HARBOR_MACOS_SDK_KEY {
+        return false;
+    }
     value.starts_with("harbor-macos-sdk:")
         || value.starts_with("canix:")
         || value.starts_with("syndb:")
         || value.ends_with(":PLACEHOLDER")
 }
-
 fn nix_string_literal(expr: &Expr) -> Option<String> {
     let Expr::Str(s) = expr else {
         return None;
@@ -1126,10 +1661,35 @@ fn expand_to_full_line_span(
     start..end
 }
 
-fn find_nix_config_binding(root: &rnix::Root) -> Option<(rnix::ast::AttrpathValue, AttrSet)> {
-    let expr = root.expr()?;
-    let Expr::AttrSet(top_set) = expr else {
-        return None;
+struct NixConfigTargets {
+    block: Option<(rnix::ast::AttrpathValue, AttrSet)>,
+    dotted: Vec<(String, rnix::ast::AttrpathValue)>,
+}
+
+fn attr_segment_name(attr: Attr) -> Option<String> {
+    match attr {
+        Attr::Ident(ident) => Some(ident.to_string()),
+        Attr::Str(s) => {
+            let raw = s.to_string();
+            if raw.contains("${") {
+                None
+            } else {
+                raw.strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .map(str::to_owned)
+            }
+        }
+        Attr::Dynamic(_) => None,
+    }
+}
+
+fn find_nix_config_targets(root: &rnix::Root) -> NixConfigTargets {
+    let mut targets = NixConfigTargets {
+        block: None,
+        dotted: Vec::new(),
+    };
+    let Some(Expr::AttrSet(top_set)) = root.expr() else {
+        return targets;
     };
     for entry in top_set.entries() {
         let Entry::AttrpathValue(binding) = entry else {
@@ -1138,20 +1698,31 @@ fn find_nix_config_binding(root: &rnix::Root) -> Option<(rnix::ast::AttrpathValu
         let Some(attrpath) = binding.attrpath() else {
             continue;
         };
-        let names: Vec<String> = attrpath
-            .attrs()
-            .filter_map(|attr| match attr {
-                Attr::Ident(ident) => Some(ident.to_string()),
-                _ => None,
-            })
-            .collect();
+        let names: Option<Vec<String>> = attrpath.attrs().map(attr_segment_name).collect();
+        let Some(names) = names else {
+            continue;
+        };
         if names.as_slice() == ["nixConfig"]
             && let Some(Expr::AttrSet(nix_cfg_set)) = binding.value()
         {
-            return Some((binding, nix_cfg_set));
+            targets.block = Some((binding, nix_cfg_set));
+        } else if names.len() == 2 && names[0] == "nixConfig" {
+            targets.dotted.push((names[1].clone(), binding));
         }
     }
-    None
+    targets
+}
+
+type CacheAttrRewrite = (bool, Range<usize>, Option<String>, usize, String);
+type PendingTextReplacement = (Range<usize>, Option<String>, usize, usize, String);
+
+fn extract_nix_cache_values(val_expr: &Expr) -> Option<(bool, Vec<String>)> {
+    if let Some(list_items) = nix_list_string_literals(val_expr) {
+        Some((false, list_items.into_iter().map(|(s, _)| s).collect()))
+    } else {
+        nix_string_literal(val_expr)
+            .map(|single| (true, single.split_whitespace().map(str::to_owned).collect()))
+    }
 }
 
 fn plan_flake_nix_config_migration(
@@ -1174,45 +1745,85 @@ fn plan_flake_nix_config_migration(
         return Ok(());
     }
     let root = parsed.tree();
-    let Some((nix_config_binding, nix_config_set)) = find_nix_config_binding(&root) else {
+    let targets = find_nix_config_targets(&root);
+    if targets.block.is_none() && targets.dotted.is_empty() {
         return Ok(());
-    };
+    }
 
-    let mut total_entries = 0usize;
-    let mut non_cache_entries = 0usize;
-    let mut stale_entries_found: Vec<(String, usize, String)> = Vec::new();
-    let mut cache_attr_rewrites: Vec<(Range<usize>, Option<String>, usize, String)> = Vec::new();
-    let mut fully_removed_cache_attrs = 0usize;
+    // Collect every cache-related binding from both `nixConfig = { ... };` and
+    // dotted `nixConfig.<attr> = ...;` forms.
+    let mut total_block_entries = 0usize;
+    let mut non_cache_block_entries = 0usize;
+    let mut cache_bindings: Vec<(
+        bool,
+        String,
+        rnix::ast::AttrpathValue,
+        Expr,
+        bool,
+        Vec<String>,
+    )> = Vec::new();
 
-    for entry in nix_config_set.entries() {
-        total_entries += 1;
-        let Entry::AttrpathValue(binding) = entry else {
-            non_cache_entries += 1;
-            continue;
-        };
-        let Some(attrpath) = binding.attrpath() else {
-            non_cache_entries += 1;
-            continue;
-        };
-        let attr_name = attrpath.to_string().trim_matches('"').to_owned();
+    if let Some((_, ref nix_config_set)) = targets.block {
+        for entry in nix_config_set.entries() {
+            total_block_entries += 1;
+            let Entry::AttrpathValue(binding) = entry else {
+                non_cache_block_entries += 1;
+                continue;
+            };
+            let Some(attrpath) = binding.attrpath() else {
+                non_cache_block_entries += 1;
+                continue;
+            };
+            let attr_name = attrpath.to_string().trim_matches('"').to_owned();
+            if !STALE_CACHE_ATTRS.contains(&attr_name.as_str()) {
+                non_cache_block_entries += 1;
+                continue;
+            }
+            let Some(val_expr) = binding.value() else {
+                non_cache_block_entries += 1;
+                continue;
+            };
+            let Some((is_string_attr, items)) = extract_nix_cache_values(&val_expr) else {
+                non_cache_block_entries += 1;
+                continue;
+            };
+            cache_bindings.push((true, attr_name, binding, val_expr, is_string_attr, items));
+        }
+    }
+    for (attr_name, binding) in &targets.dotted {
         if !STALE_CACHE_ATTRS.contains(&attr_name.as_str()) {
-            non_cache_entries += 1;
             continue;
         }
         let Some(val_expr) = binding.value() else {
-            non_cache_entries += 1;
             continue;
         };
-        let (is_string_attr, items): (bool, Vec<String>) =
-            if let Some(list_items) = nix_list_string_literals(&val_expr) {
-                (false, list_items.into_iter().map(|(s, _)| s).collect())
-            } else if let Some(single) = nix_string_literal(&val_expr) {
-                (true, single.split_whitespace().map(str::to_owned).collect())
-            } else {
-                non_cache_entries += 1;
-                continue;
-            };
+        let Some((is_string_attr, items)) = extract_nix_cache_values(&val_expr) else {
+            continue;
+        };
+        cache_bindings.push((
+            false,
+            attr_name.clone(),
+            binding.clone(),
+            val_expr,
+            is_string_attr,
+            items,
+        ));
+    }
 
+    // Check whether the current authoritative harbor-macos-sdk key is declared
+    // so updating a repo to the active pin does not classify it as stale.
+    let has_current_macos_sdk_key = cache_bindings.iter().any(|(_, attr, _, _, _, items)| {
+        attr.contains("trusted-public-keys")
+            && items
+                .iter()
+                .any(|item| item == CURRENT_HARBOR_MACOS_SDK_KEY)
+    });
+
+    let mut stale_entries_found: Vec<(String, usize, String)> = Vec::new();
+    let mut cache_attr_rewrites: Vec<CacheAttrRewrite> = Vec::new();
+    let mut fully_removed_block_attrs = 0usize;
+
+    for (in_block, attr_name, binding, val_expr, is_string_attr, items) in cache_bindings {
         let is_key_attr = attr_name.contains("trusted-public-keys");
         let mut kept: Vec<String> = Vec::new();
         let mut stale_in_attr: Vec<String> = Vec::new();
@@ -1220,7 +1831,7 @@ fn plan_flake_nix_config_migration(
             let stale = if is_key_attr {
                 is_stale_trusted_public_key(literal)
             } else {
-                is_stale_substituter(literal)
+                is_stale_substituter(literal, has_current_macos_sdk_key)
             };
             if stale {
                 stale_in_attr.push(literal.clone());
@@ -1228,9 +1839,6 @@ fn plan_flake_nix_config_migration(
                 kept.push(literal.clone());
             }
         }
-        // If the only remaining trusted key alongside a retired Canix key is
-        // standard cache.nixos.org-1 (or cache.nixos.org for substituters),
-        // retire that redundant default entry too.
         if !stale_in_attr.is_empty()
             && ((is_key_attr && kept.iter().all(|k| k.starts_with("cache.nixos.org-1:")))
                 || (!is_key_attr
@@ -1245,16 +1853,18 @@ fn plan_flake_nix_config_migration(
         }
 
         let binding_range = ast_range(&binding);
-        let start_byte = binding_range.start;
-        let line_no = line_number_at(content, start_byte);
+        let line_no = line_number_at(content, binding_range.start);
         for s in &stale_in_attr {
             stale_entries_found.push((attr_name.clone(), line_no, s.clone()));
         }
 
         if kept.is_empty() {
-            fully_removed_cache_attrs += 1;
+            if in_block {
+                fully_removed_block_attrs += 1;
+            }
             let span = expand_to_full_line_span(content, binding_range, false);
             cache_attr_rewrites.push((
+                in_block,
                 span,
                 None,
                 line_no,
@@ -1277,6 +1887,7 @@ fn plan_flake_nix_config_migration(
                 )
             };
             cache_attr_rewrites.push((
+                in_block,
                 val_range,
                 Some(replacement),
                 line_no,
@@ -1309,46 +1920,51 @@ fn plan_flake_nix_config_migration(
 
     let mut after_content = content.to_owned();
     let mut hunks = Vec::new();
-    let remove_whole_nix_config =
-        non_cache_entries == 0 && fully_removed_cache_attrs == total_entries;
+    let remove_whole_block = targets.block.is_some()
+        && total_block_entries > 0
+        && non_cache_block_entries == 0
+        && fully_removed_block_attrs == total_block_entries;
 
-    if remove_whole_nix_config {
-        let span = expand_to_full_line_span(content, ast_range(&nix_config_binding), true);
+    let mut pending_replacements: Vec<PendingTextReplacement> = Vec::new();
+    if remove_whole_block && let Some((ref nix_config_binding, _)) = targets.block {
+        let span = expand_to_full_line_span(content, ast_range(nix_config_binding), true);
         let start_line = line_number_at(content, span.start);
         let end_line = line_number_at(content, span.end.saturating_sub(1));
-        let removed_slice = &content[span.clone()];
         let stale_summary: BTreeSet<&str> = stale_entries_found
             .iter()
             .map(|(_, _, val)| val.as_str())
             .collect();
-        after_content.replace_range(span, "");
-        hunks.push(DigestBoundHunk {
-            rule_id: "flake.retire-stale-nix-config".to_owned(),
-            description: format!(
+        pending_replacements.push((
+            span,
+            None,
+            start_line,
+            end_line,
+            format!(
                 "retire stale flake.nix nixConfig block ({})",
                 stale_summary.into_iter().collect::<Vec<_>>().join(", ")
             ),
+        ));
+    }
+    for (in_block, span, replacement, line_no, description) in cache_attr_rewrites {
+        if in_block && remove_whole_block {
+            continue;
+        }
+        pending_replacements.push((span, replacement, line_no, line_no, description));
+    }
+
+    pending_replacements.sort_by_key(|a| std::cmp::Reverse(a.0.start));
+    for (span, replacement, start_line, end_line, description) in pending_replacements {
+        let before_slice = &content[span.clone()];
+        let after_slice = replacement.as_deref().unwrap_or("");
+        after_content.replace_range(span, after_slice);
+        hunks.push(DigestBoundHunk {
+            rule_id: "flake.retire-stale-nix-config".to_owned(),
+            description,
             start_line,
             end_line,
-            before_sha256: sha256_hex(removed_slice.as_bytes()),
-            after_sha256: sha256_hex(b""),
+            before_sha256: sha256_hex(before_slice.as_bytes()),
+            after_sha256: sha256_hex(after_slice.as_bytes()),
         });
-    } else {
-        // Apply byte-range replacements from back to front so offsets stay valid.
-        cache_attr_rewrites.sort_by_key(|a| std::cmp::Reverse(a.0.start));
-        for (span, replacement, line_no, description) in cache_attr_rewrites {
-            let before_slice = &content[span.clone()];
-            let after_slice = replacement.as_deref().unwrap_or("");
-            after_content.replace_range(span, after_slice);
-            hunks.push(DigestBoundHunk {
-                rule_id: "flake.retire-stale-nix-config".to_owned(),
-                description,
-                start_line: line_no,
-                end_line: line_no,
-                before_sha256: sha256_hex(before_slice.as_bytes()),
-                after_sha256: sha256_hex(after_slice.as_bytes()),
-            });
-        }
     }
 
     // Re-parse the edited flake.nix to guarantee valid Nix syntax before accepting.

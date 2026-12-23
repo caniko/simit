@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use super::GENERATED_WORKFLOW_MARKER;
+use super::step_conditions::{PushOutcome, StepCondition};
 use crate::config::CiConfig;
 use crate::project::GeneratedFile;
 
@@ -56,6 +57,14 @@ fn workflow_steps(files: &[GeneratedFile]) -> Result<Vec<(String, String, String
                 .into_iter()
                 .flatten()
             {
+                if step
+                    .get("if")
+                    .and_then(serde_yaml::Value::as_str)
+                    .and_then(StepCondition::parse)
+                    .is_some_and(|cond| cond.push_outcome() == PushOutcome::RunnerScoped)
+                {
+                    continue;
+                }
                 let (Some(name), Some(run)) = (
                     step.get("name").and_then(serde_yaml::Value::as_str),
                     step.get("run").and_then(serde_yaml::Value::as_str),

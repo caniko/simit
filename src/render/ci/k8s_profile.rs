@@ -5,7 +5,7 @@
 //! repository variable gate, and security invariant comes from the static
 //! catalog constants declared in this module.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
@@ -112,19 +112,32 @@ pub fn is_k8s_catalog_enable_var(name: &str) -> bool {
 }
 
 /// If `expr` is one of the exact static `canix-k8s-v1` catalog `runs-on`
+/// expressions, return its validated hosted Ubuntu fallback label together
+/// with the static catalog runner specs it can route to.
+/// Any non-catalog or arbitrary `${{ ... }}` expression returns `None` so
+/// admission fails closed.
+pub fn parse_k8s_runs_on_specs(expr: &str) -> Option<(&'static str, Vec<K8sRunnerSpec>)> {
+    let trimmed = expr.trim();
+    for &fallback in ALLOWED_HOSTED_UBUNTU_FALLBACKS {
+        if trimmed == cpu_runs_on_expr(fallback, false, false) {
+            return Some((fallback, vec![CANIX_K8S_CPU_V1]));
+        }
+        if trimmed == cpu_runs_on_expr(fallback, true, false) {
+            return Some((fallback, vec![CANIX_K8S_CPU_V1, CANIX_K8S_PUBLIC_V1]));
+        }
+        if trimmed == kvm_runs_on_expr(fallback) {
+            return Some((fallback, vec![CANIX_K8S_KVM_V1]));
+        }
+    }
+    None
+}
+
+/// If `expr` is one of the exact static `canix-k8s-v1` catalog `runs-on`
 /// expressions, return its validated hosted Ubuntu fallback label.
 /// Any non-catalog or arbitrary `${{ ... }}` expression returns `None` so
 /// admission fails closed.
 pub fn parse_k8s_runs_on_hosted_fallback(expr: &str) -> Option<&'static str> {
-    let trimmed = expr.trim();
-    ALLOWED_HOSTED_UBUNTU_FALLBACKS
-        .iter()
-        .copied()
-        .find(|&fallback| {
-            trimmed == cpu_runs_on_expr(fallback, false, false)
-                || trimmed == cpu_runs_on_expr(fallback, true, false)
-                || trimmed == kvm_runs_on_expr(fallback)
-        })
+    parse_k8s_runs_on_specs(expr).map(|(fallback, _)| fallback)
 }
 
 /// Active `canix-k8s-v1` profile context passed into CI renderers.
@@ -161,6 +174,24 @@ pub const fn catalog_spec(tier: K8sRunnerTier) -> K8sRunnerSpec {
 /// Whether a runner label is an allowed GitHub-hosted `x86_64` Ubuntu fallback.
 pub fn is_hosted_ubuntu_x86_64_fallback(label: &str) -> bool {
     ALLOWED_HOSTED_UBUNTU_FALLBACKS.contains(&label)
+}
+
+/// Whether `label` matches GitHub's published hosted runner image naming
+/// scheme (e.g. `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, `windows-latest`).
+pub fn is_github_hosted_runner_label(label: &str) -> bool {
+    let mut parts = label.split('-');
+    let (Some(os), Some(version)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let suffix = parts.next();
+    matches!(os, "ubuntu" | "macos" | "windows")
+        && (version == "latest"
+            || (!version.is_empty()
+                && version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.')))
+        && suffix.is_none_or(|suffix| matches!(suffix, "arm" | "intel" | "large" | "xlarge"))
+        && parts.next().is_none()
 }
 
 /// Whether a runner label collides with a `canix-k8s-v1` catalog label or
@@ -220,10 +251,16 @@ pub fn validate_manual_runner_overrides(
                     "{table_name}.{system}: manual runner `{label}` conflicts with [ci].runner_profile = \"canix-k8s-v1\"; logical ARC runner labels are managed by the profile catalog"
                 );
             }
-            if system == "x86_64-linux" && !is_hosted_ubuntu_x86_64_fallback(label) {
+            if system == "x86_64-linux" {
+                if !is_hosted_ubuntu_x86_64_fallback(label) {
+                    bail!(
+                        "{table_name}.x86_64-linux: conflicting manual Linux runner override `{label}` in migrated lane under [ci].runner_profile = \"canix-k8s-v1\"; use a standard hosted x86_64 Ubuntu fallback ({})",
+                        ALLOWED_HOSTED_UBUNTU_FALLBACKS.join(", ")
+                    );
+                }
+            } else if !is_github_hosted_runner_label(label) {
                 bail!(
-                    "{table_name}.x86_64-linux: conflicting manual Linux runner override `{label}` in migrated lane under [ci].runner_profile = \"canix-k8s-v1\"; use a standard hosted x86_64 Ubuntu fallback ({})",
-                    ALLOWED_HOSTED_UBUNTU_FALLBACKS.join(", ")
+                    "{table_name}.{system}: non-hosted manual runner override `{label}` cannot be combined with [ci].runner_profile = \"canix-k8s-v1\"; non-x86_64-linux legs must use standard GitHub-hosted runner labels"
                 );
             }
         }
@@ -341,7 +378,29 @@ pub fn is_kvm_installable(installable: &str, explicit_kvm: &[String]) -> bool {
         .next()
         .unwrap_or(lower.as_str())
         .trim_matches('"');
-    leaf.contains("vmtest")
+    if leaf.ends_with("-eval")
+        || leaf.ends_with("_eval")
+        || leaf.ends_with("-policy")
+        || leaf.ends_with("_policy")
+        || leaf.ends_with("-unit")
+        || leaf.ends_with("_unit")
+        || leaf.ends_with("-fmt")
+        || leaf.ends_with("_fmt")
+    {
+        return false;
+    }
+    matches!(
+        leaf,
+        "direct-network-transitions"
+            | "direnv-runtime"
+            | "resumable-operator-runtime"
+            | "harbor-db-compat-runtime"
+            | "public-edge"
+            | "cloud-host-install-bios"
+            | "cloud-host-install-uefi"
+            | "dev-agent-isolation-scope"
+            | "dev-oom-guard-protection"
+    ) || leaf.contains("vmtest")
         || leaf.contains("vm-test")
         || leaf.contains("vm_test")
         || leaf.contains("nixos-test")
@@ -392,15 +451,79 @@ pub fn is_oci_installable(installable: &str, explicit_oci: &[String]) -> bool {
 /// infrastructure that must remain on hosted runners until converted to
 /// daemonless `dockerTools` + `skopeo`.
 pub fn is_legacy_docker_command(command: &str) -> bool {
+    const DOCKER_DAEMON_SUBCOMMANDS: &[&str] = &[
+        "build",
+        "buildx",
+        "commit",
+        "compose",
+        "container",
+        "cp",
+        "create",
+        "exec",
+        "export",
+        "image",
+        "images",
+        "import",
+        "info",
+        "inspect",
+        "kill",
+        "load",
+        "login",
+        "logout",
+        "logs",
+        "manifest",
+        "network",
+        "ps",
+        "pull",
+        "push",
+        "restart",
+        "rm",
+        "rmi",
+        "run",
+        "save",
+        "start",
+        "stop",
+        "system",
+        "tag",
+        "volume",
+        "wait",
+    ];
     let lower = command.to_ascii_lowercase();
-    lower.contains("/var/run/docker.sock")
+    if lower.contains("/var/run/docker.sock")
         || lower.contains("docker-compose")
-        || lower.contains("docker compose")
-        || lower.contains("docker build")
-        || lower.contains("docker run")
-        || lower.contains("docker load")
-        || lower.contains("docker push")
         || lower.contains("dockerfile")
+    {
+        return true;
+    }
+    for segment in lower.split(['\n', ';', '|', '&']) {
+        let tokens: Vec<&str> = segment
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | '`')))
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if tok == "docker" || tok.ends_with("/docker") {
+                let mut j = idx + 1;
+                while j < tokens.len() && tokens[j].starts_with('-') {
+                    let flag = tokens[j];
+                    j += 1;
+                    if matches!(
+                        flag,
+                        "-h" | "--host" | "-c" | "--context" | "--config" | "-l" | "--log-level"
+                    ) && j < tokens.len()
+                    {
+                        j += 1;
+                    }
+                }
+                if let Some(&subcmd) = tokens.get(j)
+                    && DOCKER_DAEMON_SUBCOMMANDS.contains(&subcmd)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether an `extra_setup` command is a hosted-runner-only workaround
@@ -433,9 +556,113 @@ pub fn is_hosted_cargo_jobs_clamp(key: &str, value: &str) -> bool {
     key == "CARGO_BUILD_JOBS" && matches!(value.trim(), "1" | "2")
 }
 
+/// Partition `extra_env` pairs into `(remaining_env, hosted_jobs_clamp)` so
+/// ARC runners execute unclamped while hosted fallback restores the exact
+/// 2-core clamp via [`push_hosted_cargo_jobs_clamp_step`].
+pub fn partition_hosted_cargo_jobs_clamp(
+    env: &[(String, String)],
+) -> (Vec<(String, String)>, Option<String>) {
+    let mut clamp = None;
+    let remaining = env
+        .iter()
+        .filter_map(|(k, v)| {
+            if is_hosted_cargo_jobs_clamp(k, v) {
+                clamp = Some(v.clone());
+                None
+            } else {
+                Some((k.clone(), v.clone()))
+            }
+        })
+        .collect();
+    (remaining, clamp)
+}
+
+/// Map variant of [`partition_hosted_cargo_jobs_clamp`] for `NixBuildConfig::extra_env`.
+pub fn partition_hosted_cargo_jobs_clamp_map(
+    env: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Option<String>) {
+    let mut clamp = None;
+    let remaining = env
+        .iter()
+        .filter_map(|(k, v)| {
+            if is_hosted_cargo_jobs_clamp(k, v) {
+                clamp = Some(v.clone());
+                None
+            } else {
+                Some((k.clone(), v.clone()))
+            }
+        })
+        .collect();
+    (remaining, clamp)
+}
+
+/// Whether a project's CI configuration indicates that primary `nix flake check`
+/// realization requires KVM (either `[ci.nix_build].kvm = true` or any declared
+/// KVM VM installable in `[ci].nix_builds`).
+pub fn config_requires_primary_kvm(ci: &crate::config::CiConfig) -> bool {
+    ci.nix_build.kvm
+        || ci
+            .nix_builds
+            .iter()
+            .any(|inst| is_kvm_installable(inst, &ci.nix_build.kvm_installables))
+}
+
+/// Extract every static GitHub Actions secret name referenced via `secrets.NAME`,
+/// `secrets['NAME']`, or `secrets["NAME"]`. Fails closed with an error if a
+/// dynamic/computed `secrets[...]` expression is encountered.
+pub fn extract_secret_references(content: &str) -> Result<BTreeSet<String>> {
+    let is_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut names = BTreeSet::new();
+    for (start, _) in content.match_indices("secrets") {
+        let prev_ok = content[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_word(ch) && ch != '.');
+        if !prev_ok {
+            continue;
+        }
+        let rest = &content[start + "secrets".len()..];
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let end = after_dot.find(|ch| !is_word(ch)).unwrap_or(after_dot.len());
+            let name = &after_dot[..end];
+            if !name.is_empty() {
+                names.insert(name.to_owned());
+            }
+        } else if let Some(after_bracket) = rest.strip_prefix('[') {
+            let trimmed = after_bracket.trim_start();
+            let quote = trimmed.chars().next().filter(|&c| c == '\'' || c == '"');
+            let parsed = quote.and_then(|q| {
+                let inner = &trimmed[q.len_utf8()..];
+                let (key, tail) = inner.split_once(q)?;
+                tail.trim_start().starts_with(']').then_some(key)
+            });
+            match parsed {
+                Some(name) if !name.is_empty() => {
+                    names.insert(name.to_owned());
+                }
+                _ => {
+                    bail!(
+                        "dynamic or non-literal `secrets[...]` reference is not permitted under [ci].runner_profile = \"canix-k8s-v1\""
+                    );
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Whether `text` references any GitHub Actions secret via dot notation,
+/// bracket notation, or dynamic indexing (fails closed as `true` on dynamic indexing).
+pub fn text_references_secrets(text: &str) -> bool {
+    match extract_secret_references(text) {
+        Ok(names) => !names.is_empty(),
+        Err(_) => true,
+    }
+}
+
 /// Whether an `extra_env` map or gate env references any GitHub Actions secret.
 pub fn env_references_secrets(env: &[(String, String)]) -> bool {
-    env.iter().any(|(_, value)| value.contains("secrets."))
+    env.iter().any(|(_, value)| text_references_secrets(value))
 }
 
 /// Emit `canix-k8s-v1` concurrency policy: cancel superseded PR runs only,
@@ -1095,61 +1322,112 @@ pub fn validate_qualification_workflow_security(
             CANIX_K8S_PUBLIC_V1.label
         );
     }
-    for forbidden in [
-        "secrets.ATTIC_",
-        "secrets.GARAGE_",
-        "ATTIC_TOKEN:",
-        "GARAGE_WRITE_TOKEN:",
-        "GARAGE_SECRET:",
-    ] {
+    let all_secret_refs = extract_secret_references(workflow_yaml)?;
+    for secret_name in &all_secret_refs {
+        let upper = secret_name.to_ascii_uppercase();
+        if upper.starts_with("ATTIC_") || upper.starts_with("GARAGE_") {
+            bail!("canix-k8s-v1 qualification workflow must never expose secret `{secret_name}`");
+        }
+    }
+    for forbidden in ["ATTIC_TOKEN:", "GARAGE_WRITE_TOKEN:", "GARAGE_SECRET:"] {
         if workflow_yaml.contains(forbidden) {
             bail!("canix-k8s-v1 qualification workflow must never expose `{forbidden}`");
         }
     }
+    let validate_runner_value = |value: &str,
+                                 allow_matrix_ref: bool,
+                                 context: &str|
+     -> Result<()> {
+        for forbidden in [
+            "github.event.pull_request.title",
+            "github.event.pull_request.body",
+            "github.event.pull_request.head.ref",
+            "github.event.head_commit",
+            "github.event.issue",
+            "github.event.comment",
+            "github.event.commits",
+            "github.head_ref",
+        ] {
+            if value.contains(forbidden) {
+                bail!(
+                    "canix-k8s-v1 {context} expression must not interpolate untrusted event payload field `{forbidden}`"
+                );
+            }
+        }
+        if value.contains("${{") {
+            let trimmed = value.trim();
+            let is_matrix = allow_matrix_ref && trimmed == "${{ matrix.runner }}";
+            if !is_matrix && parse_k8s_runs_on_specs(trimmed).is_none() {
+                bail!(
+                    "canix-k8s-v1 {context} expression `{trimmed}` is not a static catalog runner expression"
+                );
+            }
+        }
+        Ok(())
+    };
     if let Some(jobs) = parsed.get("jobs").and_then(serde_yaml::Value::as_mapping) {
         for (job_key, job_val) in jobs {
+            let job_name = job_key.as_str().unwrap_or("<unnamed>");
             if let Some(perms) = job_val.get("permissions") {
-                let job_name = job_key.as_str().unwrap_or("<unnamed>");
                 check_permissions(perms, &format!("job `{job_name}`"))?;
             }
             if job_val.get("secrets").and_then(serde_yaml::Value::as_str) == Some("inherit") {
-                let job_name = job_key.as_str().unwrap_or("<unnamed>");
                 bail!(
                     "canix-k8s-v1 qualification job `{job_name}` must never use `secrets: inherit`"
                 );
             }
             let job_serialized = serde_yaml::to_string(job_val).unwrap_or_default();
             if job_serialized.contains(CANIX_K8S_PUBLIC_V1.label)
-                && job_serialized.contains("secrets.")
+                && text_references_secrets(&job_serialized)
             {
-                let job_name = job_key.as_str().unwrap_or("<unnamed>");
                 bail!(
                     "canix-k8s-v1 job `{job_name}` routes to {} and must never reference GitHub secrets",
                     CANIX_K8S_PUBLIC_V1.label
                 );
             }
-        }
-    }
-    // Verify runs-on / matrix runner expressions never interpolate untrusted event payload fields.
-    for line in workflow_yaml.lines() {
-        let trimmed = line.trim_start();
-        if let Some(expr) = trimmed
-            .strip_prefix("runs-on:")
-            .or_else(|| trimmed.strip_prefix("runner:"))
-        {
-            for forbidden in [
-                "github.event.pull_request.title",
-                "github.event.pull_request.body",
-                "github.event.pull_request.head.ref",
-                "github.event.head_commit",
-                "github.event.issue",
-                "github.event.comment",
-                "github.head_ref",
-            ] {
-                if expr.contains(forbidden) {
-                    bail!(
-                        "canix-k8s-v1 runs-on expression must not interpolate untrusted event payload field `{forbidden}`"
-                    );
+            if let Some(runs_on) = job_val.get("runs-on") {
+                if let Some(s) = runs_on.as_str() {
+                    validate_runner_value(s, true, &format!("job `{job_name}` runs-on"))?;
+                } else if let Some(seq) = runs_on.as_sequence() {
+                    for item in seq {
+                        if let Some(s) = item.as_str() {
+                            validate_runner_value(s, true, &format!("job `{job_name}` runs-on"))?;
+                        }
+                    }
+                }
+            }
+            if let Some(matrix) = job_val
+                .get("strategy")
+                .and_then(|s| s.get("matrix"))
+                .and_then(serde_yaml::Value::as_mapping)
+            {
+                if let Some(runners) = matrix
+                    .get(serde_yaml::Value::String("runner".into()))
+                    .and_then(serde_yaml::Value::as_sequence)
+                {
+                    for item in runners {
+                        if let Some(s) = item.as_str() {
+                            validate_runner_value(
+                                s,
+                                false,
+                                &format!("job `{job_name}` matrix.runner"),
+                            )?;
+                        }
+                    }
+                }
+                if let Some(includes) = matrix
+                    .get(serde_yaml::Value::String("include".into()))
+                    .and_then(serde_yaml::Value::as_sequence)
+                {
+                    for row in includes {
+                        if let Some(s) = row.get("runner").and_then(serde_yaml::Value::as_str) {
+                            validate_runner_value(
+                                s,
+                                false,
+                                &format!("job `{job_name}` matrix.include.runner"),
+                            )?;
+                        }
+                    }
                 }
             }
         }

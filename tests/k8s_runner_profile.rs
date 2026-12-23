@@ -1026,3 +1026,727 @@ fn consolidation_edge_cases_single_crate_divergent_deps_om_ci_replace_and_prefli
     // And upload-artifact uses/with have no spurious blank line between them.
     assert!(!om_wf.content.contains("upload-artifact@\n\n        with:"));
 }
+
+fn load_project_config_toml(toml: &str) -> anyhow::Result<ProjectConfig> {
+    let dir = TempDir::new()?;
+    fs::write(dir.path().join("simit.toml"), toml)?;
+    ProjectConfig::load(dir.path())
+}
+
+#[test]
+fn scope1_security_and_classification_regressions() {
+    // 1. Bracket-notation & dynamic secret references are rejected in config validation
+    //    and in static workflow security validation.
+    for bad_env in [
+        r#"TOKEN = "${{ secrets['ATTIC_TOKEN'] }}""#,
+        r#"TOKEN = "${{ secrets[\"GARAGE_WRITE_TOKEN\"] }}""#,
+        r#"TOKEN = "${{ secrets[inputs.secret_name] }}""#,
+    ] {
+        let cfg_text = format!(
+            r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+allow_public_k8s_pool = true
+extra_env = {{ {bad_env} }}
+"#
+        );
+        assert!(
+            load_project_config_toml(&cfg_text).is_err(),
+            "expected config rejection for {bad_env}"
+        );
+    }
+    let bracket_public_wf = format!(
+        r#"name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: "{}"
+    steps:
+      - name: Leak bracket secret
+        run: echo "${{{{ secrets['CUSTOM_TOKEN'] }}}}"
+"#,
+        k8s_profile::cpu_runs_on_expr("ubuntu-24.04", true, false)
+    );
+    assert!(
+        k8s_profile::validate_qualification_workflow_security(&bracket_public_wf, true).is_err()
+    );
+
+    // 2. Folded YAML `runs-on: >-` with untrusted event payload or non-catalog expr fails closed.
+    let folded_payload_wf = r"name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: >-
+      ${{ github.event.pull_request.title }}
+    steps:
+      - run: echo hi
+";
+    assert!(
+        k8s_profile::validate_qualification_workflow_security(folded_payload_wf, false).is_err()
+    );
+
+    let non_catalog_expr_wf = r"name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: >-
+      ${{ vars.CUSTOM_RUNNER || 'ubuntu-24.04' }}
+    steps:
+      - run: echo hi
+";
+    assert!(
+        k8s_profile::validate_qualification_workflow_security(non_catalog_expr_wf, false).is_err()
+    );
+
+    // 3. Non-hosted custom labels on non-x86_64-linux systems are rejected; hosted labels pass.
+    let bad_arm_cfg = r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+[ci.nix_system_runners]
+"x86_64-linux" = "ubuntu-24.04"
+"aarch64-linux" = "atlas-arm64"
+"#;
+    assert!(load_project_config_toml(bad_arm_cfg).is_err());
+    let ok_hosted_cfg = r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+[ci.nix_system_runners]
+"x86_64-linux" = "ubuntu-24.04"
+"aarch64-linux" = "ubuntu-24.04-arm"
+"aarch64-darwin" = "macos-15"
+"#;
+    assert!(load_project_config_toml(ok_hosted_cfg).is_ok());
+    // 4. KVM classification covers real canix-toolbelt VM checks without misclassifying eval/unit/runCommand checks.
+    for vm_inst in [
+        ".#checks.x86_64-linux.direct-network-transitions",
+        ".#checks.x86_64-linux.direnv-runtime",
+        ".#checks.x86_64-linux.resumable-operator-runtime",
+        ".#checks.x86_64-linux.harbor-db-compat-runtime",
+        ".#checks.x86_64-linux.public-edge",
+        ".#checks.x86_64-linux.dev-agent-isolation-scope",
+        ".#checks.x86_64-linux.dev-oom-guard-protection",
+    ] {
+        assert!(
+            k8s_profile::is_kvm_installable(vm_inst, &[]),
+            "expected KVM classification for {vm_inst}"
+        );
+    }
+    for cpu_inst in [
+        ".#checks.x86_64-linux.direct-network-eval",
+        ".#checks.x86_64-linux.build-train-policy",
+        ".#checks.x86_64-linux.roborev-unit",
+        ".#checks.x86_64-linux.opencode-jev-runtime",
+    ] {
+        assert!(
+            !k8s_profile::is_kvm_installable(cpu_inst, &[]),
+            "unexpected KVM classification for {cpu_inst}"
+        );
+    }
+
+    // 5. Legacy Docker command detection catches buildx / exec / flags / ps / info without false positives.
+    for docker_cmd in [
+        "docker buildx build --load .",
+        "docker --context prod run alpine true",
+        "docker exec ctr id",
+        "docker ps -a",
+        "docker info",
+        "docker pull ghcr.io/example/img:latest",
+    ] {
+        assert!(
+            k8s_profile::is_legacy_docker_command(docker_cmd),
+            "expected legacy docker detection for `{docker_cmd}`"
+        );
+    }
+    assert!(!k8s_profile::is_legacy_docker_command(
+        "nix build .#ociImages.x86_64-linux.app && skopeo inspect docker-archive:result"
+    ));
+
+    // 6. System-qualified ociImages / dockerImages installables pass [ci.nix_build].system_runners validation.
+    let oci_sys_cfg = r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+nix_builds = [
+  ".#ociImages.x86_64-linux.server",
+  ".#dockerImages.x86_64-linux.worker",
+]
+[ci.nix_build.system_runners]
+"x86_64-linux" = "ubuntu-24.04"
+"#;
+    load_project_config_toml(oci_sys_cfg)
+        .expect("ociImages and dockerImages must be recognized by system_runners");
+}
+
+#[test]
+fn scope2_workflow_routing_clamps_and_display_names_regressions() {
+    let pkg = sample_package("demo", BTreeMap::new(), true, false, None);
+    let runners = default_runners("ubuntu-24.04");
+
+    // 1. Required gate referencing a secret inside `run:` NEVER routes to canix-k8s-public-v1.
+    let gate_secret_files = ci::primary_files(FilesRequest {
+        provider: CiProvider::Actions,
+        platform: Platform::Github,
+        crow: &CrowCiConfig::default(),
+        runtime: Runtime::Nix,
+        package: &pkg,
+        file_suffix: None,
+        self_check: SelfCheckOptions {
+            enabled: false,
+            release: false,
+            runner_override: None,
+            windows_runner_override: None,
+            packages: &[],
+            workspace: false,
+        },
+        runners: &runners,
+        options: CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            allow_public_k8s_pool: true,
+            required_gates: vec![RequiredGate {
+                id: "run-secret".to_owned(),
+                run: "TOKEN=${{ secrets['API_TOKEN'] }} ./scripts/check.sh".to_owned(),
+                timeout_minutes: 15,
+                secret: None,
+                env: BTreeMap::new(),
+                runtime: None,
+                artifacts: None,
+            }],
+            ..CiOptions::default()
+        },
+        step_runners: &BTreeMap::new(),
+    })
+    .expect("render gate with secret in run");
+    let parsed_gate_wf: serde_yaml::Value =
+        serde_yaml::from_str(&gate_secret_files[0].content).expect("yaml");
+    let gate_runs_on = parsed_gate_wf["jobs"]["gate-run-secret"]["runs-on"]
+        .as_str()
+        .expect("runs-on");
+    assert!(!gate_runs_on.contains(CANIX_K8S_PUBLIC_V1.label));
+
+    // 2. Primary ci.yaml with k8s_kvm_primary routes `nix flake check` realization to KVM
+    //    (both single-job and independent_lanes `realization` lane, NOT `evaluation`/`rust`).
+    let kvm_single = ci::primary_files(FilesRequest {
+        provider: CiProvider::Actions,
+        platform: Platform::Github,
+        crow: &CrowCiConfig::default(),
+        runtime: Runtime::Nix,
+        package: &pkg,
+        file_suffix: None,
+        self_check: SelfCheckOptions {
+            enabled: false,
+            release: false,
+            runner_override: None,
+            windows_runner_override: None,
+            packages: &[],
+            workspace: false,
+        },
+        runners: &runners,
+        options: CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            k8s_kvm_primary: true,
+            nix_flake_check: true,
+            extra_env: vec![("CARGO_BUILD_JOBS".to_owned(), "2".to_owned())],
+            required_env: vec!["CARGO_BUILD_JOBS".to_owned()],
+            ..CiOptions::default()
+        },
+        step_runners: &BTreeMap::new(),
+    })
+    .expect("render kvm single-job");
+    let kvm_single_content = &kvm_single[0].content;
+    assert!(kvm_single_content.contains(CANIX_K8S_KVM_V1.label));
+    assert!(kvm_single_content.contains("Verify ARC KVM capability"));
+    // Hosted CARGO_BUILD_JOBS clamp step MUST appear BEFORE `Verify required environment`.
+    let clamp_pos = kvm_single_content
+        .find("Apply hosted Cargo parallelism clamp")
+        .expect("clamp step");
+    let req_env_pos = kvm_single_content
+        .find("Validate required environment")
+        .expect("required env step");
+    assert!(clamp_pos < req_env_pos);
+
+    let kvm_lanes = ci::primary_files(FilesRequest {
+        provider: CiProvider::Actions,
+        platform: Platform::Github,
+        crow: &CrowCiConfig::default(),
+        runtime: Runtime::Nix,
+        package: &pkg,
+        file_suffix: None,
+        self_check: SelfCheckOptions {
+            enabled: false,
+            release: false,
+            runner_override: None,
+            windows_runner_override: None,
+            packages: &[],
+            workspace: false,
+        },
+        runners: &runners,
+        options: CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            independent_lanes: true,
+            k8s_kvm_primary: true,
+            nix_flake_check: true,
+            ..CiOptions::default()
+        },
+        step_runners: &BTreeMap::new(),
+    })
+    .expect("render kvm independent lanes");
+    let parsed_lanes: serde_yaml::Value =
+        serde_yaml::from_str(&kvm_lanes[0].content).expect("yaml");
+    assert!(
+        parsed_lanes["jobs"]["realization"]["runs-on"]
+            .as_str()
+            .unwrap()
+            .contains(CANIX_K8S_KVM_V1.label)
+    );
+    assert!(
+        parsed_lanes["jobs"]["evaluation"]["runs-on"]
+            .as_str()
+            .unwrap()
+            .contains(CANIX_K8S_CPU_V1.label)
+    );
+    assert!(
+        parsed_lanes["jobs"]["rust"]["runs-on"]
+            .as_str()
+            .unwrap()
+            .contains(CANIX_K8S_CPU_V1.label)
+    );
+
+    // 3. Legacy Docker check_command stays on hosted runner in primary ci.yaml.
+    let docker_primary = ci::primary_files(FilesRequest {
+        provider: CiProvider::Actions,
+        platform: Platform::Github,
+        crow: &CrowCiConfig::default(),
+        runtime: Runtime::Nix,
+        package: &pkg,
+        file_suffix: None,
+        self_check: SelfCheckOptions {
+            enabled: false,
+            release: false,
+            runner_override: None,
+            windows_runner_override: None,
+            packages: &[],
+            workspace: false,
+        },
+        runners: &runners,
+        options: CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            check_command: Some("docker buildx build --load .".to_owned()),
+            ..CiOptions::default()
+        },
+        step_runners: &BTreeMap::new(),
+    })
+    .expect("render docker primary");
+    let parsed_docker: serde_yaml::Value =
+        serde_yaml::from_str(&docker_primary[0].content).expect("yaml");
+    assert_eq!(
+        parsed_docker["jobs"]["test"]["runs-on"].as_str(),
+        Some("ubuntu-24.04")
+    );
+    assert!(!docker_primary[0].content.contains("ARC image preflight"));
+
+    // 4. Multi-system nix_flake_ci preserves displayed job names via display_runner.
+    let mut sys_runners = BTreeMap::new();
+    sys_runners.insert("x86_64-linux".to_owned(), "ubuntu-24.04".to_owned());
+    sys_runners.insert("aarch64-darwin".to_owned(), "macos-15".to_owned());
+    let flake_dir = TempDir::new().expect("tempdir");
+    fs::write(
+        flake_dir.path().join("flake.nix"),
+        "{ outputs = _: { checks.x86_64-linux.default = {}; }; }\n",
+    )
+    .expect("write flake");
+    fs::write(
+        flake_dir.path().join("simit.toml"),
+        r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+[ci.nix_system_runners]
+"x86_64-linux" = "ubuntu-24.04"
+"aarch64-darwin" = "macos-15"
+"#,
+    )
+    .expect("write simit.toml");
+    let init_flake = common::simit()
+        .current_dir(flake_dir.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .expect("init ci flake");
+    assert!(
+        init_flake.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_flake.stderr)
+    );
+    let flake_ci = fs::read_to_string(flake_dir.path().join(".github/workflows/ci.yaml"))
+        .expect("read flake ci");
+    assert!(
+        flake_ci.contains("name: flake-check (${{ matrix.system }}, ${{ matrix.display_runner }})")
+    );
+    assert!(flake_ci.contains("display_runner: ubuntu-24.04"));
+    assert!(flake_ci.contains("display_runner: macos-15"));
+
+    // 5. Hosted 2-core CARGO_BUILD_JOBS clamp is stripped from job env in nix-builds matrix
+    //    and grouped nix-builds + dependencies jobs under canix-k8s-v1.
+    let nb_dir = TempDir::new().expect("tempdir");
+    fs::write(
+        nb_dir.path().join("flake.nix"),
+        "{ outputs = _: { packages.x86_64-linux.app = {}; }; }\n",
+    )
+    .expect("write flake");
+    fs::write(
+        nb_dir.path().join("simit.toml"),
+        r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner = "ubuntu-24.04"
+runner_profile = "canix-k8s-v1"
+nix_builds = [".#packages.x86_64-linux.app"]
+
+[ci.nix_build]
+only = true
+capture_results = true
+check_systems = ["x86_64-linux"]
+extra_env = { CARGO_BUILD_JOBS = "2", RUST_LOG = "info" }
+required_env = ["CARGO_BUILD_JOBS"]
+dependency_installables = [".#packages.x86_64-linux.deps"]
+[ci.nix_build.groups]
+core = [".#packages.x86_64-linux.app"]
+"#,
+    )
+    .expect("write simit.toml");
+    let init_nb = common::simit()
+        .current_dir(nb_dir.path())
+        .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+        .output()
+        .expect("init ci nix-builds");
+    assert!(
+        init_nb.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_nb.stderr)
+    );
+    let nb_wf = fs::read_to_string(nb_dir.path().join(".github/workflows/nix-builds.yaml"))
+        .expect("read nix-builds.yaml");
+    assert!(!nb_wf.contains("CARGO_BUILD_JOBS: \"2\""));
+    assert!(nb_wf.contains("RUST_LOG: \"info\""));
+    // Appears in both `build` and `dependencies` jobs.
+    assert_eq!(
+        nb_wf
+            .matches("Apply hosted Cargo parallelism clamp")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn scope3_consolidation_limits_local_ci_explicit_groups_and_preflight_exec_regressions() {
+    // 1. Disjoint external deps (reqwest vs serde) reject `--workspace` due to transitive feature unification.
+    let mut p1 = sample_package("crate-a", BTreeMap::new(), false, false, None);
+    p1.dependencies.push(Dependency {
+        name: "reqwest".to_owned(),
+        source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+        path: None,
+        kind: None,
+        optional: false,
+        uses_default_features: true,
+        features: Vec::new(),
+        target: None,
+        rename: None,
+        req: Some("^0.12".to_owned()),
+    });
+    let mut p2 = sample_package("crate-b", BTreeMap::new(), false, false, None);
+    p2.dependencies.push(Dependency {
+        name: "serde".to_owned(),
+        source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+        path: None,
+        kind: None,
+        optional: false,
+        uses_default_features: true,
+        features: Vec::new(),
+        target: None,
+        rename: None,
+        req: Some("^1".to_owned()),
+    });
+    let base_opts = CiOptions {
+        runner_profile: Some(RunnerProfile::CanixK8sV1),
+        k8s_consolidation: K8sConsolidation::Consolidated,
+        ..CiOptions::default()
+    };
+    assert!(matches!(
+        analyze_workspace_aggregate_eligibility(&[p1.clone(), p2], &base_opts),
+        WorkspaceAggregateDecision::SequentialPackages { .. }
+    ));
+
+    // 2. Partial workspace selection rejects `--workspace`.
+    let partial_opts = CiOptions {
+        partial_workspace_selection: true,
+        ..base_opts.clone()
+    };
+    assert!(matches!(
+        analyze_workspace_aggregate_eligibility(&[p1], &partial_opts),
+        WorkspaceAggregateDecision::SequentialPackages { .. }
+    ));
+
+    // 3. Single crate with optional feature (`extra`, no `default`) and `all_features = true`
+    //    keeps its `--no-default-features` pass via sequential `-p` mode.
+    let opt_feat_pkg = sample_package(
+        "opt-feat",
+        BTreeMap::from([("extra".to_owned(), vec![])]),
+        false,
+        true,
+        None,
+    );
+    let all_feat_opts = CiOptions {
+        all_features: true,
+        ..base_opts
+    };
+    assert!(matches!(
+        analyze_workspace_aggregate_eligibility(
+            std::slice::from_ref(&opt_feat_pkg),
+            &all_feat_opts
+        ),
+        WorkspaceAggregateDecision::SequentialPackages { .. }
+    ));
+    let opt_plan =
+        plan_consolidated_rust_ci(&[opt_feat_pkg], &all_feat_opts, false).expect("opt plan");
+    assert!(
+        opt_plan
+            .recorded_steps
+            .iter()
+            .any(|s| s.command.contains("--no-default-features"))
+    );
+    // 4. `cargo package` command matches legacy `--allow-dirty --list` semantics!
+    assert!(opt_plan.recorded_steps.iter().any(|s| {
+        s.command
+            .contains("cargo package -p opt-feat --allow-dirty --list")
+    }));
+
+    // 5. 64-crate workspace stays strictly <= 20,000 chars per step `run:` via batching,
+    //    uses `${RUNNER_TEMP:-${TMPDIR:-/tmp}}`, and works with `ci::local::render`.
+    let many_pkgs: Vec<Package> = (0..64)
+        .map(|i| {
+            sample_package(
+                &format!("workspace-member-crate-{i:02}"),
+                BTreeMap::from([
+                    ("default".to_owned(), vec!["extra".to_owned()]),
+                    ("extra".to_owned(), vec![]),
+                ]),
+                true,
+                true,
+                Some("1.88"),
+            )
+        })
+        .collect();
+    let many_opts = CiOptions {
+        runner_profile: Some(RunnerProfile::CanixK8sV1),
+        k8s_consolidation: K8sConsolidation::Consolidated,
+        with_docs: true,
+        with_msrv: true,
+        with_nextest: true,
+        ..CiOptions::default()
+    };
+    let (many_wf, _) = render_consolidated_rust_workflow(
+        &many_pkgs,
+        SelfCheckOptions {
+            enabled: false,
+            release: false,
+            runner_override: None,
+            windows_runner_override: None,
+            packages: &[],
+            workspace: true,
+        },
+        &default_runners("ubuntu-24.04"),
+        &many_opts,
+        K8sProfileContext::new(
+            RunnerProfile::CanixK8sV1,
+            K8sConsolidation::Consolidated,
+            false,
+        ),
+    )
+    .expect("64-crate consolidated workflow must succeed within per-step limits");
+    assert!(many_wf.content.contains("(batch 1/"));
+    assert!(many_wf.content.contains("${RUNNER_TEMP:-${TMPDIR:-/tmp}}"));
+    let parsed_many: serde_yaml::Value = serde_yaml::from_str(&many_wf.content).expect("yaml");
+    for step in parsed_many["jobs"]["test"]["steps"].as_sequence().unwrap() {
+        if let Some(run) = step.get("run").and_then(serde_yaml::Value::as_str) {
+            assert!(
+                run.chars().count() <= 20_000,
+                "step exceeded 20,000 chars: {}",
+                run.chars().count()
+            );
+        }
+    }
+    let local_script = ci::local::local_gate_script(
+        std::slice::from_ref(&many_wf),
+        &simit::config::CiConfig::default(),
+    )
+    .expect("local");
+    assert!(
+        !local_script
+            .content
+            .contains("Emit quarantined NAR output list")
+    );
+    assert!(
+        local_script
+            .content
+            .contains("${RUNNER_TEMP:-${TMPDIR:-/tmp}}")
+    );
+
+    // 6. Explicit user [ci.nix_build.groups] are preserved (splitting ONLY a mixed KVM/CPU group).
+    let installables = vec![
+        ".#packages.x86_64-linux.tuwunel".to_owned(),
+        ".#nixosTests.x86_64-linux.tuwunel-vmtest".to_owned(),
+        ".#packages.x86_64-linux.clients".to_owned(),
+        ".#nixosTests.x86_64-linux.atlas-kernel".to_owned(),
+    ];
+    let mut explicit_nb = NixBuildConfig {
+        capture_results: true,
+        ..NixBuildConfig::default()
+    };
+    explicit_nb.groups.insert(
+        "tuwunel".to_owned(),
+        vec![
+            ".#packages.x86_64-linux.tuwunel".to_owned(),
+            ".#nixosTests.x86_64-linux.tuwunel-vmtest".to_owned(),
+        ],
+    );
+    explicit_nb.groups.insert(
+        "clients".to_owned(),
+        vec![".#packages.x86_64-linux.clients".to_owned()],
+    );
+    explicit_nb.groups.insert(
+        "atlas-kernel".to_owned(),
+        vec![".#nixosTests.x86_64-linux.atlas-kernel".to_owned()],
+    );
+    let planned_groups =
+        plan_consolidated_nix_groups(&installables, &explicit_nb).expect("explicit groups");
+    assert_eq!(planned_groups.max_parallel, Some(1));
+    assert!(planned_groups.capture_results);
+    assert!(planned_groups.kvm);
+    assert_eq!(
+        planned_groups.groups.get("clients"),
+        Some(&vec![".#packages.x86_64-linux.clients".to_owned()])
+    );
+    assert_eq!(
+        planned_groups.groups.get("atlas-kernel"),
+        Some(&vec![".#nixosTests.x86_64-linux.atlas-kernel".to_owned()])
+    );
+    assert_eq!(
+        planned_groups.groups.get("tuwunel"),
+        Some(&vec![".#packages.x86_64-linux.tuwunel".to_owned()])
+    );
+    assert_eq!(
+        planned_groups.groups.get("tuwunel-kvm"),
+        Some(&vec![".#nixosTests.x86_64-linux.tuwunel-vmtest".to_owned()])
+    );
+
+    // 7. Execute the actual emitted ARC preflight script under bash against mock
+    //    generic-baseline and userns-nix-sandbox runner-tier.json manifests.
+    #[cfg(unix)]
+    {
+        let preflight_step = parsed_many["jobs"]["test"]["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|s| {
+                s.get("id").and_then(serde_yaml::Value::as_str) == Some("canix-k8s-preflight")
+            })
+            .expect("ARC preflight step");
+        let raw_script = preflight_step["run"].as_str().expect("run script");
+
+        for (tier_json, expected_tier, expected_sandbox, expected_remote) in [
+            (
+                r#"{"tier":"generic-baseline","sandbox":false}"#,
+                "generic-baseline",
+                "false",
+                "local",
+            ),
+            (
+                r#"{"tier":"userns-nix-sandbox","sandbox":true}"#,
+                "userns-nix-sandbox",
+                "true",
+                "daemon",
+            ),
+        ] {
+            let sandbox = TempDir::new().expect("preflight sandbox");
+            let fake_bin = sandbox.path().join("bin");
+            let fake_nix_store = sandbox.path().join("nix-store");
+            let fake_nix_db = sandbox.path().join("db.sqlite");
+            let fake_manifest = sandbox.path().join("runner-tier.json");
+            let gh_env = sandbox.path().join("github_env");
+            let gh_out = sandbox.path().join("github_output");
+            let runner_tmp = sandbox.path().join("tmp");
+            fs::create_dir_all(&fake_bin).expect("mkdir bin");
+            fs::create_dir_all(&fake_nix_store).expect("mkdir store");
+            fs::create_dir_all(&runner_tmp).expect("mkdir tmp");
+            fs::write(&fake_nix_db, b"sqlite").expect("write db");
+            fs::write(&fake_manifest, tier_json).expect("write manifest");
+            fs::write(&gh_env, "").expect("write gh_env");
+            fs::write(&gh_out, "").expect("write gh_out");
+            for tool in ["nix", "attic", "sccache", "skopeo"] {
+                use std::os::unix::fs::PermissionsExt;
+                let tool_path = fake_bin.join(tool);
+                fs::write(&tool_path, "#!/usr/bin/env bash\nexit 0\n").expect("write stub");
+                fs::set_permissions(&tool_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
+            let rewritten = raw_script
+                .replace("/nix/store", fake_nix_store.to_str().unwrap())
+                .replace("/nix/var/nix/db/db.sqlite", fake_nix_db.to_str().unwrap())
+                .replace(
+                    "/run/canix/runner-tier.json",
+                    fake_manifest.to_str().unwrap(),
+                );
+            let path_env = format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let exec_out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&rewritten)
+                .env("PATH", path_env)
+                .env("NIX_REMOTE", "local")
+                .env("RUNNER_TEMP", &runner_tmp)
+                .env("GITHUB_ENV", &gh_env)
+                .env("GITHUB_OUTPUT", &gh_out)
+                .output()
+                .expect("run ARC preflight script");
+            assert!(
+                exec_out.status.success(),
+                "preflight failed for {expected_tier}: stderr={}",
+                String::from_utf8_lossy(&exec_out.stderr)
+            );
+            let env_written = fs::read_to_string(&gh_env).expect("read gh_env");
+            let out_written = fs::read_to_string(&gh_out).expect("read gh_out");
+            assert!(
+                env_written.contains(&format!("CANIX_K8S_RUNNER_TIER={expected_tier}")),
+                "env:\n{env_written}"
+            );
+            assert!(
+                env_written.contains(&format!("CANIX_K8S_NIX_SANDBOX={expected_sandbox}")),
+                "env:\n{env_written}"
+            );
+            assert!(
+                env_written.contains(&format!("NIX_REMOTE={expected_remote}")),
+                "env:\n{env_written}"
+            );
+            assert!(
+                out_written.contains(&format!("sandbox={expected_sandbox}")),
+                "out:\n{out_written}"
+            );
+        }
+    }
+}

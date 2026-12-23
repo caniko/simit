@@ -626,6 +626,8 @@ impl ResolvedCiInputs {
             runner_profile: self.runner_profile,
             k8s_consolidation: self.k8s_consolidation,
             allow_public_k8s_pool: self.allow_public_k8s_pool,
+            k8s_kvm_primary: crate::render::ci::k8s_profile::config_requires_primary_kvm(&cfg.ci),
+            partial_workspace_selection: false,
             nix_builds: cfg.ci.nix_builds.clone(),
             components: cfg.ci.components.clone(),
             repository_checks: true,

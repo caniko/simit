@@ -97,7 +97,6 @@ pub struct OffloadMigrateCommand {
     pub diff: bool,
     #[arg(
         long,
-        conflicts_with = "check",
         help = "Apply digest-verified hunks atomically (requires a clean Git tree)"
     )]
     pub apply: bool,

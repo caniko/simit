@@ -1384,9 +1384,8 @@ impl NixBuildConfig {
         let system = parts.next().ok_or_else(invalid)?;
         let name = parts.next();
         let valid_output = match output {
-            "checks" | "packages" | "legacyPackages" | "devShells" | "nixosTests" => {
-                name.is_some_and(|name| !name.is_empty())
-            }
+            "checks" | "packages" | "legacyPackages" | "devShells" | "nixosTests" | "ociImages"
+            | "dockerImages" => name.is_some_and(|name| !name.is_empty()),
             "formatter" | "defaultPackage" | "devShell" => name.is_none(),
             _ => false,
         };
@@ -6310,28 +6309,43 @@ fn validate_runner_profile(ci: &CiConfig) -> Result<()> {
         &ci.nix_system_runners,
         &ci.nix_build.system_runners,
     )?;
-    if ci.allow_public_k8s_pool {
-        let has_forbidden_secret = |name: &str| {
-            let upper = name.to_ascii_uppercase();
-            upper.contains("ATTIC") || upper.contains("GARAGE")
-        };
-        if ci
-            .required_secrets
-            .iter()
-            .chain(&ci.nix_build.required_secrets)
-            .any(|s| has_forbidden_secret(s))
-            || ci
-                .extra_env
-                .values()
-                .chain(ci.nix_build.extra_env.values())
-                .any(|v| {
-                    let upper = v.to_ascii_uppercase();
-                    upper.contains("SECRETS.ATTIC") || upper.contains("SECRETS.GARAGE")
-                })
-        {
+    let is_forbidden_k8s_qual_secret = |name: &str| {
+        let upper = name.to_ascii_uppercase();
+        upper.starts_with("ATTIC_") || upper.starts_with("GARAGE_")
+    };
+    for secret in ci
+        .required_secrets
+        .iter()
+        .chain(&ci.nix_build.required_secrets)
+    {
+        if is_forbidden_k8s_qual_secret(secret) {
             bail!(
-                "simit project config: [ci].allow_public_k8s_pool cannot expose Attic or Garage write tokens in qualification workflows"
+                "simit project config: [ci].runner_profile = \"canix-k8s-v1\" cannot expose Attic or Garage write token `{secret}` in qualification workflows"
             );
+        }
+    }
+    let text_fields = ci
+        .extra_env
+        .values()
+        .chain(ci.nix_build.extra_env.values())
+        .chain(ci.extra_setup.iter())
+        .chain(ci.nix_build.extra_setup.iter())
+        .chain(ci.nix_build.post_build.iter())
+        .chain(ci.nix_build.post_build_always.iter())
+        .chain(ci.check_command.iter())
+        .chain(
+            ci.required_gates
+                .iter()
+                .flat_map(|gate| gate.env.values().chain(std::iter::once(&gate.run))),
+        );
+    for text in text_fields {
+        let refs = crate::render::ci::k8s_profile::extract_secret_references(text)?;
+        for secret in refs {
+            if is_forbidden_k8s_qual_secret(&secret) {
+                bail!(
+                    "simit project config: [ci].runner_profile = \"canix-k8s-v1\" cannot expose Attic or Garage write token `{secret}` in qualification workflows"
+                );
+            }
         }
     }
     Ok(())

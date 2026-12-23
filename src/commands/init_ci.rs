@@ -332,6 +332,7 @@ pub fn run(command: InitCiCommand) -> Result<()> {
         .unwrap_or_else(|| resolved.omnix_ref.clone());
     let mut options = resolved.ci_options(&cfg, with_artifacts, omnix_ref.clone());
     crate::ci_resolution::apply_cargo_metadata(&mut options, &metadata)?;
+    options.partial_workspace_selection = packages.len() < metadata.workspace_members.len();
     options.publish_crates = publish_crates;
     let runner_override =
         if platform == Platform::Github && cfg.ci.platform != Some(Platform::Github) {
@@ -1430,6 +1431,7 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
                 &cfg.ci.push_branches,
                 cfg.ci.nix_setup_action_ref.as_ref(),
                 cfg.ci.k8s_profile_context(),
+                ci::k8s_profile::config_requires_primary_kvm(&cfg.ci),
             )?
         };
         let mut files = if cfg.ci.nix_build.only {

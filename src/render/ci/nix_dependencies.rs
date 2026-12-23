@@ -2,7 +2,9 @@
 use super::consolidation::push_k8s_extra_setup_steps;
 use super::k8s_profile::{
     K8sProfileContext, cpu_runs_on_expr, env_references_secrets, hosted_ubuntu_fallback,
-    is_kvm_installable, kvm_runs_on_expr, push_k8s_kvm_steps, push_k8s_nix_setup_steps,
+    is_kvm_installable, kvm_runs_on_expr, partition_hosted_cargo_jobs_clamp_map,
+    push_hosted_cargo_jobs_clamp_step, push_k8s_kvm_steps, push_k8s_nix_setup_steps,
+    text_references_secrets,
 };
 use super::{
     NixSetupActionRef, Platform, ResolvedRunner, Result, StepCondition, nix_groups,
@@ -144,8 +146,12 @@ pub(super) fn job(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let has_secrets =
-                !options.required_secrets.is_empty() || env_references_secrets(&env_pairs);
+            let has_secrets = !options.required_secrets.is_empty()
+                || env_references_secrets(&env_pairs)
+                || extra_setup
+                    .iter()
+                    .chain(&options.extra_setup)
+                    .any(|s| text_references_secrets(s));
             cpu_runs_on_expr(fallback, k8s.allow_public_k8s_pool, has_secrets)
         }
     } else {
@@ -156,16 +162,34 @@ pub(super) fn job(
     if let Some(timeout) = options.timeout_minutes {
         writeln!(workflow, "    timeout-minutes: {timeout}").expect("write");
     }
+    let mut hosted_jobs_clamp: Option<String> = None;
+    let mut filtered_options_storage;
+    let dep_options = if k8s.is_some() {
+        let (remaining, clamp) = partition_hosted_cargo_jobs_clamp_map(&options.extra_env);
+        hosted_jobs_clamp = clamp;
+        if hosted_jobs_clamp.is_some() {
+            filtered_options_storage = options.clone();
+            filtered_options_storage.extra_env = remaining;
+            &filtered_options_storage
+        } else {
+            options
+        }
+    } else {
+        options
+    };
     workflow.push_str("    env:\n");
-    if !options.extra_env.contains_key("NIX_CONFIG") {
+    if !dep_options.extra_env.contains_key("NIX_CONFIG") {
         workflow.push_str("      NIX_CONFIG: \"experimental-features = nix-command flakes\"\n");
     }
-    for (name, value) in &options.extra_env {
+    for (name, value) in &dep_options.extra_env {
         writeln!(workflow, "      {name}: \"{}\"", yaml_double_quote(value)).expect("write");
     }
     workflow.push_str("    steps:\n");
     push_checkout_step(workflow, Platform::Github, runner);
     workflow.push_str("        with:\n          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}\n          ref: ${{ github.event.pull_request.head.sha || github.sha }}\n          persist-credentials: false\n");
+    if let Some(jobs) = &hosted_jobs_clamp {
+        push_hosted_cargo_jobs_clamp_step(workflow, jobs);
+    }
     if k8s.is_some() {
         push_k8s_nix_setup_steps(workflow, substituters, keys, nix_setup);
     } else {
@@ -188,7 +212,7 @@ pub(super) fn job(
         push_extra_setup_steps(workflow, &options.extra_setup);
     }
     push_required_env_step(workflow, &options.required_env);
-    program(workflow, "export", options, plan)?;
+    program(workflow, "export", dep_options, plan)?;
     write!(
         workflow,
         "      - name: Upload dependency evidence and closure\n        if: {}\n",

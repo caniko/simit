@@ -285,6 +285,17 @@ export RUSTC_WRAPPER=""
 fn offload_migrate_deduplicates_cargo_config_losslessly() {
     let dir = TempDir::new().expect("tempdir");
     init_git_repo(dir.path());
+    fs::write(
+        dir.path().join("flake.nix"),
+        r#"{
+  inputs.harbor.url = "git+https://github.com/caniko/harbor.git?submodules=1";
+  outputs = { harbor, ... }: {
+    devShells.x86_64-linux.default = harbor.lib.rust.mkDevShell { };
+  };
+}
+"#,
+    )
+    .expect("write harbor flake.nix");
     fs::create_dir_all(dir.path().join(".cargo")).expect("mkdir .cargo");
     fs::write(
         dir.path().join(".cargo/config.toml"),
@@ -334,6 +345,7 @@ foo = { path = "vendor/foo" }
             "offload",
             "migrate",
             "--apply",
+            "--allow-host-policy-retirement",
             "--repo",
             dir.path().to_str().unwrap(),
         ])
@@ -386,7 +398,15 @@ foo = { path = "vendor/foo" }
     fs::create_dir_all(dir2.path().join(".cargo")).expect("mkdir");
     fs::write(dir2.path().join(".cargo/config"), "[build]\njobs = 2\n").expect("write");
     commit_all(dir2.path(), "initial");
-    let plan2 = plan_offload_migration(dir2.path(), false).expect("plan2");
+    let plan2_no_flag = plan_offload_migration(dir2.path(), false).expect("plan2 no flag");
+    assert!(!plan2_no_flag.has_pending_edits());
+    assert!(
+        plan2_no_flag
+            .findings
+            .iter()
+            .any(|f| f.status == FindingStatus::HostPolicyRetirementRequired)
+    );
+    let plan2 = plan_offload_migration(dir2.path(), true).expect("plan2");
     assert_eq!(plan2.edits.len(), 1);
     assert!(
         plan2.edits[0]
@@ -481,7 +501,7 @@ fi
     init_git_repo(dirty_dir.path());
     fs::write(
         dirty_dir.path().join(".envrc"),
-        "strict_env\nuse flake .\nwatch_file ../nix-opencode-lsp/lib/default.nix\n",
+        "strict_env\nuse flake .\nwatch_file ../nix-opencode-lsp/lib/default.nix\nuse flake git+https://github.com/caniko/harbor-rs.git#opencode-lsp\n",
     )
     .expect("write");
     commit_all(dirty_dir.path(), "initial");
@@ -511,7 +531,7 @@ fi
     fs::remove_file(dirty_dir.path().join("README.md")).expect("rm");
     fs::write(
         dirty_dir.path().join(".envrc"),
-        "strict_env\nuse flake .\n# drifted\nwatch_file ../nix-opencode-lsp/lib/default.nix\n",
+        "strict_env\nuse flake .\n# drifted\nwatch_file ../nix-opencode-lsp/lib/default.nix\nuse flake git+https://github.com/caniko/harbor-rs.git#opencode-lsp\n",
     )
     .expect("mutate");
     commit_all(dirty_dir.path(), "drift");
@@ -656,4 +676,269 @@ fn offload_migrate_handles_compound_lists_non_standalone_nix_config_cfg_linux_an
             .contains("harbor-macos-sdk")
     );
     assert!(!flake_plan.edits[0].after_content.contains("nixConfig"));
+}
+
+#[test]
+fn offload_migrate_scope4_review_regressions() {
+    // 1. Repository boundary escape: tracked symlink `.cargo -> ../other/.cargo` is refused.
+    #[cfg(unix)]
+    {
+        let outer = TempDir::new().expect("outer tempdir");
+        let other_cargo = outer.path().join("other/.cargo");
+        fs::create_dir_all(&other_cargo).expect("mkdir other/.cargo");
+        let external_cfg = other_cargo.join("config.toml");
+        let external_orig = "[build]\njobs = 2\n";
+        fs::write(&external_cfg, external_orig).expect("write external cargo config");
+
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        init_git_repo(&repo);
+        std::os::unix::fs::symlink("../other/.cargo", repo.join(".cargo")).expect("symlink");
+        commit_all(&repo, "initial symlink");
+
+        let plan = plan_offload_migration(&repo, true).expect("plan symlink repo");
+        assert!(!plan.has_pending_edits());
+        assert!(
+            plan.findings
+                .iter()
+                .any(|f| f.rule_id == "offload.symlink-boundary")
+        );
+        let apply = common::simit()
+            .args([
+                "offload",
+                "migrate",
+                "--apply",
+                "--allow-host-policy-retirement",
+                "--repo",
+                repo.to_str().unwrap(),
+            ])
+            .output()
+            .expect("apply symlink repo");
+        assert!(!apply.status.success());
+        assert_eq!(
+            fs::read_to_string(&external_cfg).expect("read external"),
+            external_orig
+        );
+    }
+
+    // 2. Cargo replacements are verified against Harbor config and host policy:
+    //    (a) standalone repo without Harbor or --allow-host-policy-retirement keeps all settings.
+    let standalone = TempDir::new().expect("standalone");
+    init_git_repo(standalone.path());
+    fs::create_dir_all(standalone.path().join(".cargo")).expect("mkdir");
+    let standalone_cfg = "[profile.dev]\ndebug = \"line-tables-only\"\nsplit-debuginfo = \"unpacked\"\n\n[build]\njobs = 2\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"gcc\"\n";
+    fs::write(standalone.path().join(".cargo/config.toml"), standalone_cfg).expect("write");
+    commit_all(standalone.path(), "initial");
+    let standalone_plan = plan_offload_migration(standalone.path(), false).expect("plan");
+    assert!(
+        !standalone_plan.has_pending_edits(),
+        "standalone repo must not lose Cargo settings without verified replacement"
+    );
+
+    //    (b) Harbor flake explicitly disabling dev-profile opts and mold linker preserves both.
+    let disabled_harbor = TempDir::new().expect("disabled harbor");
+    init_git_repo(disabled_harbor.path());
+    fs::write(
+        disabled_harbor.path().join("flake.nix"),
+        r#"{
+  inputs.harbor.url = "git+https://github.com/caniko/harbor.git?submodules=1";
+  outputs = { harbor, ... }: {
+    devShells.x86_64-linux.default = harbor.lib.rust.mkDevShell {
+      cargoConfigArgs = {
+        enableDevProfileOpts = false;
+        enableMold = false;
+      };
+    };
+  };
+}
+"#,
+    )
+    .expect("write disabled harbor flake");
+    fs::create_dir_all(disabled_harbor.path().join(".cargo")).expect("mkdir");
+    fs::write(
+        disabled_harbor.path().join(".cargo/config.toml"),
+        standalone_cfg,
+    )
+    .expect("write");
+    commit_all(disabled_harbor.path(), "initial");
+    let disabled_plan = plan_offload_migration(disabled_harbor.path(), false).expect("plan");
+    assert!(!disabled_plan.has_pending_edits());
+
+    //    (c) Harbor flake with `enableMold = null` keeps x86_64 gcc linker (moldFor is false)
+    //        while removing aarch64 gcc linker (moldFor is true).
+    let null_mold = TempDir::new().expect("null mold");
+    init_git_repo(null_mold.path());
+    fs::write(
+        null_mold.path().join("flake.nix"),
+        r#"{
+  inputs.harbor.url = "git+https://github.com/caniko/harbor.git?submodules=1";
+  outputs = { harbor, ... }: {
+    devShells.x86_64-linux.default = harbor.lib.rust.mkDevShell {
+      cargoConfigArgs = { enableMold = null; };
+    };
+  };
+}
+"#,
+    )
+    .expect("write null mold flake");
+    fs::create_dir_all(null_mold.path().join(".cargo")).expect("mkdir");
+    fs::write(
+        null_mold.path().join(".cargo/config.toml"),
+        "[target.x86_64-unknown-linux-gnu]\nlinker = \"gcc\"\n\n[target.aarch64-unknown-linux-gnu]\nlinker = \"gcc\"\n",
+    )
+    .expect("write");
+    commit_all(null_mold.path(), "initial");
+    let null_mold_plan = plan_offload_migration(null_mold.path(), false).expect("plan");
+    assert_eq!(null_mold_plan.edits.len(), 1);
+    assert!(
+        null_mold_plan.edits[0]
+            .after_content
+            .contains("x86_64-unknown-linux-gnu")
+    );
+    assert!(
+        !null_mold_plan.edits[0]
+            .after_content
+            .contains("aarch64-unknown-linux-gnu")
+    );
+
+    // 3. Complex-shell detection must NOT bypass mandatory control-flow refusal across files.
+    let combo = TempDir::new().expect("combo");
+    init_git_repo(combo.path());
+    fs::write(
+        combo.path().join(".envrc"),
+        "export CARGO_HOME=\"$PWD/.cargo\"\nif test -f flake.nix; then use flake .; fi\n",
+    )
+    .expect("write .envrc");
+    fs::create_dir_all(combo.path().join(".cargo")).expect("mkdir");
+    let combo_cargo = "[build]\njobs = 2\n";
+    fs::write(combo.path().join(".cargo/config.toml"), combo_cargo).expect("write cargo");
+    commit_all(combo.path(), "initial");
+    let combo_plan = plan_offload_migration(combo.path(), true).expect("combo plan");
+    assert!(combo_plan.has_ambiguous_control_flow());
+    let combo_apply = common::simit()
+        .args([
+            "offload",
+            "migrate",
+            "--apply",
+            "--allow-host-policy-retirement",
+            "--repo",
+            combo.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("combo apply");
+    assert!(!combo_apply.status.success());
+    assert_eq!(
+        fs::read_to_string(combo.path().join(".cargo/config.toml")).expect("read cargo"),
+        combo_cargo
+    );
+
+    // 4. Inline comment mentioning harbor-rs#opencode-lsp must NOT delete `use flake .`.
+    let comment_dir = TempDir::new().expect("comment dir");
+    init_git_repo(comment_dir.path());
+    let comment_envrc = "strict_env\nuse flake . # replaces harbor-rs#opencode-lsp\n";
+    fs::write(comment_dir.path().join(".envrc"), comment_envrc).expect("write");
+    commit_all(comment_dir.path(), "initial");
+    let comment_plan = plan_offload_migration(comment_dir.path(), true).expect("plan");
+    assert!(!comment_plan.has_pending_edits());
+
+    // 5. Rust-store PATH retirement preserves unrelated PATH entries such as `$PWD/tools`.
+    let path_dir = TempDir::new().expect("path dir");
+    init_git_repo(path_dir.path());
+    fs::write(
+        path_dir.path().join(".envrc"),
+        "strict_env\nexport PATH=\"$PWD/tools:/nix/store/y4kyrkixvskwqyjmpxpprs4iranhlpyc-rust-default-1.96.0/bin:$PATH\"\nuse flake .\n",
+    )
+    .expect("write");
+    commit_all(path_dir.path(), "initial");
+    let path_plan = plan_offload_migration(path_dir.path(), true).expect("plan");
+    assert_eq!(path_plan.edits.len(), 1);
+    assert_eq!(
+        path_plan.edits[0].after_content,
+        "strict_env\nexport PATH=\"$PWD/tools:$PATH\"\nuse flake .\n"
+    );
+
+    // 6. Nonredundant modde-rs-style watch_file paired with --override-input is preserved.
+    let modde_dir = TempDir::new().expect("modde dir");
+    init_git_repo(modde_dir.path());
+    let modde_envrc = "watch_file ../nix-opencode-lsp/lib/default.nix\nuse flake . --override-input harbor-rs/nix-opencode-lsp path:../nix-opencode-lsp\n";
+    fs::write(modde_dir.path().join(".envrc"), modde_envrc).expect("write");
+    commit_all(modde_dir.path(), "initial");
+    let modde_plan = plan_offload_migration(modde_dir.path(), true).expect("plan");
+    assert!(!modde_plan.has_pending_edits());
+
+    // 7. Current authoritative harbor-macos-sdk key is NOT flagged stale.
+    let current_sdk_dir = TempDir::new().expect("current sdk");
+    init_git_repo(current_sdk_dir.path());
+    fs::write(
+        current_sdk_dir.path().join("flake.nix"),
+        r#"{
+  nixConfig = {
+    extra-substituters = ["https://attic.candee.baby/harbor-macos-sdk"];
+    extra-trusted-public-keys = ["harbor-macos-sdk:MLRX9qZASKwDh48UWON67cvYxfEbqvjfIZQmGwt1v1E="];
+  };
+  outputs = _: {};
+}
+"#,
+    )
+    .expect("write current sdk flake");
+    commit_all(current_sdk_dir.path(), "initial");
+    let current_sdk_plan = plan_offload_migration(current_sdk_dir.path(), true).expect("plan");
+    assert!(!current_sdk_plan.has_pending_edits());
+    assert_eq!(current_sdk_plan.findings.len(), 0);
+
+    // 8. Dotted `nixConfig.extra-substituters` / `nixConfig.extra-trusted-public-keys`
+    //    with rotated stale key IS detected and retired under --allow-host-policy-retirement.
+    let dotted_dir = TempDir::new().expect("dotted nixConfig");
+    init_git_repo(dotted_dir.path());
+    fs::write(
+        dotted_dir.path().join("flake.nix"),
+        r#"{
+  nixConfig.extra-substituters = ["https://attic.candee.baby/harbor-macos-sdk"];
+  nixConfig.extra-trusted-public-keys = ["harbor-macos-sdk:ci7MNMkHDqdeTS4aKwzDNEJ1175AbpVUypTRjCJoHDk="];
+  outputs = _: {};
+}
+"#,
+    )
+    .expect("write dotted flake");
+    commit_all(dotted_dir.path(), "initial");
+    let dotted_report = plan_offload_migration(dotted_dir.path(), false).expect("report");
+    assert!(!dotted_report.has_pending_edits());
+    assert_eq!(dotted_report.findings.len(), 2);
+    let dotted_retire = plan_offload_migration(dotted_dir.path(), true).expect("retire");
+    assert_eq!(dotted_retire.edits.len(), 1);
+    assert!(
+        !dotted_retire.edits[0]
+            .after_content
+            .contains("harbor-macos-sdk")
+    );
+    assert!(!dotted_retire.edits[0].after_content.contains("nixConfig"));
+
+    // 9. Documented CLI flag combination `--check --diff --apply` is accepted by Clap.
+    let cli_dir = TempDir::new().expect("cli flags");
+    init_git_repo(cli_dir.path());
+    fs::write(
+        cli_dir.path().join(".envrc"),
+        "strict_env\nuse flake .\nwatch_file ../nix-opencode-lsp/lib/default.nix\nuse flake git+https://github.com/caniko/harbor-rs.git#opencode-lsp\n",
+    )
+    .expect("write");
+    commit_all(cli_dir.path(), "initial");
+    let combined = common::simit()
+        .args([
+            "offload",
+            "migrate",
+            "--check",
+            "--diff",
+            "--apply",
+            "--repo",
+            cli_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("combined flags");
+    assert!(
+        combined.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&combined.stderr)
+    );
+    let cli_after = fs::read_to_string(cli_dir.path().join(".envrc")).expect("read");
+    assert!(!cli_after.contains("opencode-lsp"));
 }

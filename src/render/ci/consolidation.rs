@@ -10,10 +10,11 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::k8s_profile::{
-    self, K8sProfileContext, cpu_runs_on_expr, env_references_secrets, hosted_ubuntu_fallback,
-    is_hosted_cargo_jobs_clamp, is_hosted_only_extra_setup, is_kvm_installable, is_oci_installable,
-    push_hosted_cargo_jobs_clamp_step, push_k8s_checkout_step, push_k8s_concurrency,
-    push_k8s_nix_setup_steps, push_quarantined_nar_output_step,
+    K8sProfileContext, cpu_runs_on_expr, env_references_secrets, hosted_ubuntu_fallback,
+    is_hosted_only_extra_setup, is_kvm_installable, is_legacy_docker_command, is_oci_installable,
+    kvm_runs_on_expr, partition_hosted_cargo_jobs_clamp, push_hosted_cargo_jobs_clamp_step,
+    push_k8s_checkout_step, push_k8s_concurrency, push_k8s_kvm_steps, push_k8s_nix_setup_steps,
+    push_quarantined_nar_output_step, text_references_secrets,
     validate_qualification_workflow_security,
 };
 use super::{
@@ -21,11 +22,11 @@ use super::{
     OmCiMode, SelfCheckOptions, StepCondition, clippy_targets, command_prefix, docs_command_prefix,
     feature_args, github_action_version, msrv_check_command, needs_no_default_pass,
     project_check_command, push_ci_branches, push_docs_gate_job, push_docs_gate_keys,
-    push_generated_workflow_header, push_github_read_permissions, push_job_env,
-    push_nix_cargo_bin_path_step, push_nix_cargo_cache_steps, push_om_ci_step,
-    push_quality_ci_steps, push_required_env_step, push_required_gate_jobs,
-    push_required_secrets_header, push_sccache_stats_step, push_self_check_steps, shell_word,
-    trim_trailing_blank_lines, unit_test_target_args,
+    push_extra_setup_steps, push_generated_workflow_header, push_github_read_permissions,
+    push_install_nix_step_with_cache, push_job_env, push_nix_cargo_bin_path_step,
+    push_nix_cargo_cache_steps, push_om_ci_step, push_quality_ci_steps, push_required_env_step,
+    push_required_gate_jobs, push_required_secrets_header, push_sccache_stats_step,
+    push_self_check_steps, runs_on, shell_word, trim_trailing_blank_lines, unit_test_target_args,
 };
 use crate::cargo::Package;
 use crate::cli::{Platform, Runtime, WorkspaceStrategy};
@@ -212,6 +213,12 @@ pub fn analyze_workspace_aggregate_eligibility(
     if options.check_command.is_some() {
         return WorkspaceAggregateDecision::WorkspaceAggregate;
     }
+    if options.partial_workspace_selection {
+        reasons.push(
+            "selected packages are a strict subset of workspace members; `--workspace` would expand to unselected crates"
+                .to_owned(),
+        );
+    }
     if !options.exclude_packages.is_empty() {
         reasons.push("workspace uses [ci].exclude_packages".to_owned());
     }
@@ -221,12 +228,14 @@ pub fn analyze_workspace_aggregate_eligibility(
     if options.with_msrv {
         reasons.push("workspace enables MSRV verification per crate".to_owned());
     }
-    let mut any_default_features = false;
+    let mut member_opts = options.clone();
+    member_opts.workspace_strategy = WorkspaceStrategy::Members;
+    let mut any_needs_no_default = false;
     let mut any_doctests = false;
     let mut any_publishable = false;
     for pkg in packages {
-        if pkg.has_non_empty_default_feature() {
-            any_default_features = true;
+        if needs_no_default_pass(pkg, &member_opts) {
+            any_needs_no_default = true;
         }
         if pkg.has_doctests() {
             any_doctests = true;
@@ -235,9 +244,9 @@ pub fn analyze_workspace_aggregate_eligibility(
             any_publishable = true;
         }
     }
-    if any_default_features && !options.all_features {
+    if any_needs_no_default {
         reasons.push(
-            "one or more packages have non-empty default features requiring isolated -p --no-default-features verification"
+            "one or more packages require isolated -p --no-default-features verification"
                 .to_owned(),
         );
     }
@@ -253,10 +262,11 @@ pub fn analyze_workspace_aggregate_eligibility(
     }
 
     if packages.len() > 1 {
+        type NormalizedExtDep = (String, Option<String>, Option<String>, bool, Vec<String>);
         let mut any_optional_features = false;
         let mut any_dep_feature_edge = false;
-        let mut dep_feature_profiles: BTreeMap<&str, BTreeSet<(bool, Vec<String>)>> =
-            BTreeMap::new();
+        let mut external_dep_sets: Vec<BTreeSet<NormalizedExtDep>> =
+            Vec::with_capacity(packages.len());
         let first_lib = packages.first().is_some_and(Package::has_library_target);
         let first_bin = packages.first().is_some_and(Package::has_binary_target);
         let mut mixed_target_kinds = false;
@@ -265,26 +275,36 @@ pub fn analyze_workspace_aggregate_eligibility(
             if pkg.has_any_feature() {
                 any_optional_features = true;
             }
+            let mut pkg_ext_deps = BTreeSet::new();
             for dep in &pkg.dependencies {
                 if dep.optional || !dep.uses_default_features || dep.target.is_some() {
                     any_dep_feature_edge = true;
                 }
-                let mut sorted_feats = dep.features.clone();
-                sorted_feats.sort();
-                sorted_feats.dedup();
-                dep_feature_profiles
-                    .entry(dep.name.as_str())
-                    .or_default()
-                    .insert((dep.uses_default_features, sorted_feats));
+                if dep.path.is_none() {
+                    let mut sorted_feats = dep.features.clone();
+                    sorted_feats.sort();
+                    sorted_feats.dedup();
+                    pkg_ext_deps.insert((
+                        dep.name.clone(),
+                        dep.req.clone(),
+                        dep.kind.clone(),
+                        dep.uses_default_features,
+                        sorted_feats,
+                    ));
+                }
             }
+            external_dep_sets.push(pkg_ext_deps);
             if pkg.has_library_target() != first_lib || pkg.has_binary_target() != first_bin {
                 mixed_target_kinds = true;
             }
         }
 
-        let any_divergent_shared_dep_features = dep_feature_profiles
-            .values()
-            .any(|profiles| profiles.len() > 1);
+        // With `--no-deps` metadata, disjoint external dependencies can pull in
+        // different transitive features that unify under `--workspace`. Require
+        // identical normalized external dependency sets across all members.
+        let any_divergent_external_deps = external_dep_sets
+            .first()
+            .is_some_and(|first| external_dep_sets.iter().skip(1).any(|set| set != first));
 
         if any_optional_features {
             reasons.push(
@@ -292,9 +312,9 @@ pub fn analyze_workspace_aggregate_eligibility(
                     .to_owned(),
             );
         }
-        if any_dep_feature_edge || any_divergent_shared_dep_features {
+        if any_dep_feature_edge || any_divergent_external_deps {
             reasons.push(
-                "workspace dependency graph contains optional, no-default-features, target-conditional, or divergent shared-dependency feature edges"
+                "workspace members have optional, no-default-features, target-conditional, or non-identical external dependency graphs that can unify transitive features under --workspace"
                     .to_owned(),
             );
         }
@@ -561,7 +581,7 @@ fn append_rust_repo_gates(
         }
         for gate in &options.required_gates {
             let mut caps = BTreeSet::new();
-            if k8s_profile::is_legacy_docker_command(&gate.run) {
+            if is_legacy_docker_command(&gate.run) {
                 caps.insert(GateCapability::HostedDocker);
             } else {
                 caps.insert(GateCapability::LinuxX86_64Cpu);
@@ -1313,7 +1333,9 @@ pub fn plan_consolidated_rust_ci(
                     recorded_steps.push(RecordedGateStep {
                         gate_id: format!("pkg:{}:package", pkg.name),
                         display_name: format!("Package crate {}", pkg.name),
-                        command: format!("{prefix}cargo package -p {pkg_word}"),
+                        command: format!(
+                            "{prefix}cargo package -p {pkg_word} --allow-dirty --list"
+                        ),
                         keys: pkg_keys,
                     });
                 }
@@ -1354,40 +1376,74 @@ pub fn plan_consolidated_nix_groups(
         inv
     };
 
-    let mut buckets: BTreeMap<(String, bool), Vec<String>> = BTreeMap::new();
     let any_explicit_or_named_kvm = installables
         .iter()
         .any(|inst| is_kvm_installable(inst, &base.kvm_installables));
-
-    for inst in installables {
+    let installable_is_kvm = |inst: &str| -> bool {
         let system = infer_installable_system(inst).unwrap_or_else(|| "x86_64-linux".to_owned());
-        let is_kvm = system == "x86_64-linux"
+        system == "x86_64-linux"
             && (is_kvm_installable(inst, &base.kvm_installables)
-                || (base.kvm && !any_explicit_or_named_kvm));
-        buckets
-            .entry((system, is_kvm))
-            .or_default()
-            .push(inst.clone());
-    }
-
-    let systems: BTreeSet<&str> = buckets.keys().map(|(sys, _)| sys.as_str()).collect();
-    let multi_system = systems.len() > 1 || !base.system_runners.is_empty();
+                || (base.kvm && !any_explicit_or_named_kvm))
+    };
 
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut has_kvm_group = false;
-    for ((system, is_kvm), members) in buckets {
-        if is_kvm {
-            has_kvm_group = true;
+    if base.groups.is_empty() {
+        let mut buckets: BTreeMap<(String, bool), Vec<String>> = BTreeMap::new();
+        for inst in installables {
+            let system =
+                infer_installable_system(inst).unwrap_or_else(|| "x86_64-linux".to_owned());
+            let is_kvm = installable_is_kvm(inst);
+            buckets
+                .entry((system, is_kvm))
+                .or_default()
+                .push(inst.clone());
         }
-        let group_name = match (is_kvm, multi_system) {
-            (true, false) => "nix-kvm".to_owned(),
-            (true, true) => format!("nix-kvm-{system}"),
-            (false, false) => "nix-cpu".to_owned(),
-            (false, true) => format!("nix-cpu-{system}"),
-        };
-        groups.insert(group_name, members);
-    }
 
+        let systems: BTreeSet<&str> = buckets.keys().map(|(sys, _)| sys.as_str()).collect();
+        let multi_system = systems.len() > 1 || !base.system_runners.is_empty();
+
+        for ((system, is_kvm), members) in buckets {
+            if is_kvm {
+                has_kvm_group = true;
+            }
+            let group_name = match (is_kvm, multi_system) {
+                (true, false) => "nix-kvm".to_owned(),
+                (true, true) => format!("nix-kvm-{system}"),
+                (false, false) => "nix-cpu".to_owned(),
+                (false, true) => format!("nix-cpu-{system}"),
+            };
+            groups.insert(group_name, members);
+        }
+    } else {
+        // Preserve user-declared [ci.nix_build.groups] boundaries (e.g. heavy
+        // patched-kernel VM isolation or family-scoped cargoArtifacts), splitting
+        // only an explicit group that mixes KVM and non-KVM installables.
+        base.validate_groups(installables)?;
+        let existing_names: BTreeSet<String> = base.groups.keys().cloned().collect();
+        for (name, members) in &base.groups {
+            let (kvm_members, ordinary_members): (Vec<String>, Vec<String>) = members
+                .iter()
+                .cloned()
+                .partition(|inst| installable_is_kvm(inst));
+            if kvm_members.is_empty() {
+                groups.insert(name.clone(), ordinary_members);
+            } else if ordinary_members.is_empty() {
+                has_kvm_group = true;
+                groups.insert(name.clone(), kvm_members);
+            } else {
+                has_kvm_group = true;
+                groups.insert(name.clone(), ordinary_members);
+                let mut kvm_name = format!("{name}-kvm");
+                let mut suffix = 2usize;
+                while existing_names.contains(&kvm_name) || groups.contains_key(&kvm_name) {
+                    kvm_name = format!("{name}-kvm-{suffix}");
+                    suffix += 1;
+                }
+                groups.insert(kvm_name, kvm_members);
+            }
+        }
+    }
     let mut consolidated = base.clone();
     consolidated.groups = groups;
     consolidated.capture_results = true;
@@ -1437,10 +1493,40 @@ pub fn render_consolidated_rust_workflow(
         .find(|pkg| !options.exclude_packages.contains(&pkg.name))
         .expect("plan_consolidated_rust_ci validated non-empty packages");
 
+    let legacy_docker_primary = options
+        .check_command
+        .as_deref()
+        .is_some_and(is_legacy_docker_command)
+        || options
+            .extra_setup
+            .iter()
+            .any(|s| is_legacy_docker_command(s));
+    let job_k8s = (!legacy_docker_primary).then_some(k8s);
+    let primary_needs_kvm = job_k8s.is_some()
+        && options.k8s_kvm_primary
+        && options.flake_check_command() == Some("nix flake check");
+
     let hosted_fallback = hosted_ubuntu_fallback(&runners.ci);
-    let job_has_secrets =
-        !options.required_secrets.is_empty() || env_references_secrets(&options.extra_env);
-    let job_runs_on = cpu_runs_on_expr(hosted_fallback, k8s.allow_public_k8s_pool, job_has_secrets);
+    let job_runs_on = if let Some(job_k8s) = job_k8s {
+        if primary_needs_kvm {
+            kvm_runs_on_expr(hosted_fallback)
+        } else {
+            let job_has_secrets = !options.required_secrets.is_empty()
+                || env_references_secrets(&options.extra_env)
+                || options
+                    .extra_setup
+                    .iter()
+                    .chain(options.check_command.iter())
+                    .any(|s| text_references_secrets(s));
+            cpu_runs_on_expr(
+                hosted_fallback,
+                job_k8s.allow_public_k8s_pool,
+                job_has_secrets,
+            )
+        }
+    } else {
+        runs_on(&runners.ci)
+    };
 
     let mut workflow = String::new();
     push_generated_workflow_header(&mut workflow);
@@ -1454,41 +1540,45 @@ pub fn render_consolidated_rust_workflow(
     push_docs_gate_keys(&mut workflow, Platform::Github, &[]);
     writeln!(workflow, "    runs-on: {job_runs_on}").expect("write");
 
-    // Strip hosted 2-core CARGO_BUILD_JOBS clamp from job env; apply it in a
-    // hosted-only step so ARC pods run unclamped.
+    // Strip hosted 2-core CARGO_BUILD_JOBS clamp from job env on ARC-routed jobs;
+    // restore it in a hosted-only step BEFORE `Verify required environment`.
     let mut hosted_jobs_clamp: Option<String> = None;
-    let filtered_env: Vec<(String, String)> = options
-        .extra_env
-        .iter()
-        .filter_map(|(k, v)| {
-            if is_hosted_cargo_jobs_clamp(k, v) {
-                hosted_jobs_clamp = Some(v.clone());
-                None
-            } else {
-                Some((k.clone(), v.clone()))
-            }
-        })
-        .collect();
-    push_job_env(
-        &mut workflow,
-        Platform::Github,
-        Runtime::Nix,
-        &filtered_env,
-        true,
-    );
+    let filtered_env: Vec<(String, String)>;
+    let job_env = if job_k8s.is_some() {
+        let (remaining, clamp) = partition_hosted_cargo_jobs_clamp(&options.extra_env);
+        hosted_jobs_clamp = clamp;
+        filtered_env = remaining;
+        &filtered_env[..]
+    } else {
+        &options.extra_env[..]
+    };
+    push_job_env(&mut workflow, Platform::Github, Runtime::Nix, job_env, true);
     workflow.push_str("    steps:\n");
     let checkout_version =
         github_action_version(Some(&runners.ci), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION);
     push_k8s_checkout_step(&mut workflow, checkout_version);
-    push_required_env_step(&mut workflow, &options.required_env);
-    push_k8s_nix_setup_steps(
-        &mut workflow,
-        &options.ci_nix_substituters,
-        &options.ci_nix_trusted_public_keys,
-        options.nix_setup_action_ref.as_ref(),
-    );
     if let Some(jobs) = &hosted_jobs_clamp {
         push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
+    }
+    push_required_env_step(&mut workflow, &options.required_env);
+    if job_k8s.is_some() {
+        push_k8s_nix_setup_steps(
+            &mut workflow,
+            &options.ci_nix_substituters,
+            &options.ci_nix_trusted_public_keys,
+            options.nix_setup_action_ref.as_ref(),
+        );
+        if primary_needs_kvm {
+            push_k8s_kvm_steps(&mut workflow, false, false);
+        }
+    } else {
+        push_install_nix_step_with_cache(
+            &mut workflow,
+            Platform::Github,
+            &options.ci_nix_substituters,
+            &options.ci_nix_trusted_public_keys,
+            options.nix_setup_action_ref.as_ref(),
+        );
     }
     push_nix_cargo_cache_steps(
         &mut workflow,
@@ -1498,22 +1588,52 @@ pub fn render_consolidated_rust_workflow(
         "test",
     );
     push_nix_cargo_bin_path_step(&mut workflow);
-    push_k8s_extra_setup_steps(&mut workflow, &options.extra_setup);
+    if job_k8s.is_some() {
+        push_k8s_extra_setup_steps(&mut workflow, &options.extra_setup);
+    } else {
+        push_extra_setup_steps(&mut workflow, &options.extra_setup);
+    }
 
-    // Prepare the consolidated gate ledger before running checks.
+    // Chunk consolidated step scripts well below GitHub Actions' 21,000-character
+    // per-step `run:` limit, and fall back from RUNNER_TEMP to TMPDIR / /tmp for
+    // local script replays (`scripts/ci-local.sh`).
+    let max_step_run_bytes: usize = 14_000;
     if !plan.recorded_steps.is_empty() {
-        workflow.push_str(
-            "      - name: Initialize consolidated gate inventory\n        shell: bash\n        run: |\n          set -euo pipefail\n          expected=\"$RUNNER_TEMP/simit-expected-gates.txt\"\n          outcomes=\"$RUNNER_TEMP/simit-gate-outcomes.tsv\"\n          : > \"$expected\"\n          : > \"$outcomes\"\n",
-        );
+        let init_header_first = "          set -euo pipefail\n          gate_tmp=\"${RUNNER_TEMP:-${TMPDIR:-/tmp}}\"\n          expected=\"$gate_tmp/simit-expected-gates.txt\"\n          outcomes=\"$gate_tmp/simit-gate-outcomes.tsv\"\n          : > \"$expected\"\n          : > \"$outcomes\"\n";
+        let init_header_next = "          set -euo pipefail\n          gate_tmp=\"${RUNNER_TEMP:-${TMPDIR:-/tmp}}\"\n          expected=\"$gate_tmp/simit-expected-gates.txt\"\n";
+        let mut init_batches: Vec<String> = Vec::new();
+        let mut current = init_header_first.to_owned();
         for step in &plan.recorded_steps {
-            writeln!(
-                workflow,
-                "          printf '%s\\n' {} >> \"$expected\"",
+            let line = format!(
+                "          printf '%s\\n' {} >> \"$expected\"\n",
                 shell_word(&step.gate_id)
-            )
-            .expect("write");
+            );
+            if current.len() + line.len() > max_step_run_bytes
+                && current.len() > init_header_next.len()
+            {
+                init_batches.push(std::mem::take(&mut current));
+                current.push_str(init_header_next);
+            }
+            current.push_str(&line);
         }
-        workflow.push('\n');
+        init_batches.push(current);
+        let total_init = init_batches.len();
+        for (idx, body) in init_batches.into_iter().enumerate() {
+            if total_init == 1 {
+                workflow.push_str(
+                    "      - name: Initialize consolidated gate inventory\n        shell: bash\n        run: |\n",
+                );
+            } else {
+                writeln!(
+                    workflow,
+                    "      - name: Initialize consolidated gate inventory (batch {}/{total_init})\n        shell: bash\n        run: |",
+                    idx + 1
+                )
+                .expect("write");
+            }
+            workflow.push_str(&body);
+            workflow.push('\n');
+        }
     }
 
     // Repository-wide checks (executed once inside the warm pod).
@@ -1540,21 +1660,54 @@ pub fn render_consolidated_rust_workflow(
     }
 
     // Execute all planned workspace/per-package gates sequentially inside the
-    // single warm pod, recording every gate outcome into the ledger.
+    // single warm pod, chunked below GitHub's 21,000-character per-step cap.
     if !plan.recorded_steps.is_empty() {
-        workflow.push_str(
-            "      - name: Run consolidated workspace qualification gates\n        shell: bash\n        run: |\n          set -euo pipefail\n          outcomes=\"$RUNNER_TEMP/simit-gate-outcomes.tsv\"\n          failed=0\n          run_gate() {\n            local gate_id=\"$1\"\n            local cmd=\"$2\"\n            echo \"::group::Gate $gate_id\"\n            if bash -euo pipefail -c \"$cmd\"; then\n              printf '%s\\tpass\\n' \"$gate_id\" >> \"$outcomes\"\n            else\n              printf '%s\\tfail\\n' \"$gate_id\" >> \"$outcomes\"\n              failed=1\n            fi\n            echo \"::endgroup::\"\n          }\n",
-        );
+        let run_header = "          set -euo pipefail\n          gate_tmp=\"${RUNNER_TEMP:-${TMPDIR:-/tmp}}\"\n          outcomes=\"$gate_tmp/simit-gate-outcomes.tsv\"\n          failed=0\n          run_gate() {\n            local gate_id=\"$1\"\n            local cmd=\"$2\"\n            echo \"::group::Gate $gate_id\"\n            if bash -euo pipefail -c \"$cmd\"; then\n              printf '%s\\tpass\\n' \"$gate_id\" >> \"$outcomes\"\n            else\n              printf '%s\\tfail\\n' \"$gate_id\" >> \"$outcomes\"\n              failed=1\n            fi\n            echo \"::endgroup::\"\n          }\n";
+        let run_footer = "          exit \"$failed\"\n\n";
+        let mut run_batches: Vec<String> = Vec::new();
+        let mut current = run_header.to_owned();
         for step in &plan.recorded_steps {
-            writeln!(
-                workflow,
-                "          run_gate {} {}",
-                shell_word(&step.gate_id),
-                shell_word(&step.command)
-            )
-            .expect("write");
+            let line = format!(
+                "          run_gate {} {}\n",
+                shell_word(&step.gate_id).replace('\n', "\n          "),
+                shell_word(&step.command).replace('\n', "\n          ")
+            );
+            if current.len() + line.len() + run_footer.len() > max_step_run_bytes
+                && current.len() > run_header.len()
+            {
+                current.push_str(run_footer);
+                run_batches.push(std::mem::take(&mut current));
+                current.push_str(run_header);
+            }
+            current.push_str(&line);
         }
-        workflow.push_str("          exit \"$failed\"\n\n");
+        current.push_str(run_footer);
+        run_batches.push(current);
+        let total_run = run_batches.len();
+        for (idx, body) in run_batches.into_iter().enumerate() {
+            if total_run == 1 {
+                workflow.push_str(
+                    "      - name: Run consolidated workspace qualification gates\n        shell: bash\n        run: |\n",
+                );
+            } else {
+                writeln!(
+                    workflow,
+                    "      - name: Run consolidated workspace qualification gates (batch {}/{total_run})",
+                    idx + 1
+                )
+                .expect("write");
+                if idx > 0 {
+                    writeln!(
+                        workflow,
+                        "        if: {}",
+                        StepCondition::NotCancelled.wrapped()
+                    )
+                    .expect("write");
+                }
+                workflow.push_str("        shell: bash\n        run: |\n");
+            }
+            workflow.push_str(&body);
+        }
     }
     if self_check.enabled {
         push_self_check_steps(
@@ -1571,13 +1724,15 @@ pub fn render_consolidated_rust_workflow(
     if !plan.recorded_steps.is_empty() {
         write!(
             workflow,
-            "      - name: Assert all consolidated gate outcomes\n        if: {}\n        shell: bash\n        run: |\n          set -euo pipefail\n          expected=\"$RUNNER_TEMP/simit-expected-gates.txt\"\n          outcomes=\"$RUNNER_TEMP/simit-gate-outcomes.tsv\"\n          test -s \"$expected\" || {{ echo \"FATAL: missing expected gate list\" >&2; exit 1; }}\n          test -s \"$outcomes\" || {{ echo \"FATAL: missing consolidated gate outcomes ledger\" >&2; exit 1; }}\n          missing=0\n          failed=0\n          while IFS= read -r gate_id; do\n            [ -n \"$gate_id\" ] || continue\n            status=\"$(awk -F'\\t' -v id=\"$gate_id\" '$1 == id {{ s = $2 }} END {{ print s }}' \"$outcomes\")\"\n            if [ -z \"$status\" ]; then\n              echo \"FATAL: missing consolidated gate outcome: $gate_id\" >&2\n              missing=$((missing + 1))\n            elif [ \"$status\" != \"pass\" ]; then\n              echo \"FATAL: failed consolidated gate outcome: $gate_id ($status)\" >&2\n              failed=$((failed + 1))\n            fi\n          done < \"$expected\"\n          if [ \"$missing\" -ne 0 ] || [ \"$failed\" -ne 0 ]; then\n            echo \"FATAL: consolidated gate assertion failed (missing=$missing failed=$failed)\" >&2\n            exit 1\n          fi\n\n",
+            "      - name: Assert all consolidated gate outcomes\n        if: {}\n        shell: bash\n        run: |\n          set -euo pipefail\n          gate_tmp=\"${{RUNNER_TEMP:-${{TMPDIR:-/tmp}}}}\"\n          expected=\"$gate_tmp/simit-expected-gates.txt\"\n          outcomes=\"$gate_tmp/simit-gate-outcomes.tsv\"\n          test -s \"$expected\" || {{ echo \"FATAL: missing expected gate list\" >&2; exit 1; }}\n          test -s \"$outcomes\" || {{ echo \"FATAL: missing consolidated gate outcomes ledger\" >&2; exit 1; }}\n          missing=0\n          failed=0\n          while IFS= read -r gate_id; do\n            [ -n \"$gate_id\" ] || continue\n            status=\"$(awk -F'\\t' -v id=\"$gate_id\" '$1 == id {{ s = $2 }} END {{ print s }}' \"$outcomes\")\"\n            if [ -z \"$status\" ]; then\n              echo \"FATAL: missing consolidated gate outcome: $gate_id\" >&2\n              missing=$((missing + 1))\n            elif [ \"$status\" != \"pass\" ]; then\n              echo \"FATAL: failed consolidated gate outcome: $gate_id ($status)\" >&2\n              failed=$((failed + 1))\n            fi\n          done < \"$expected\"\n          if [ \"$missing\" -ne 0 ] || [ \"$failed\" -ne 0 ]; then\n            echo \"FATAL: consolidated gate assertion failed (missing=$missing failed=$failed)\" >&2\n            exit 1\n          fi\n\n",
             StepCondition::NotCancelled.wrapped()
         )
         .expect("write");
     }
 
-    push_quarantined_nar_output_step(&mut workflow, "ci", false);
+    if job_k8s.is_some() {
+        push_quarantined_nar_output_step(&mut workflow, "ci", false);
+    }
     push_sccache_stats_step(&mut workflow, Platform::Github, Runtime::Nix);
     push_required_gate_jobs(
         &mut workflow,
@@ -1597,6 +1752,34 @@ pub fn render_consolidated_rust_workflow(
         workflow.len()
     );
     validate_qualification_workflow_security(&workflow, k8s.allow_public_k8s_pool)?;
+    // Enforce GitHub Actions' per-step `run:` character limit (< 21,000 chars).
+    let parsed_wf: serde_yaml::Value = serde_yaml::from_str(&workflow)?;
+    if let Some(jobs) = parsed_wf
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
+        for (job_key, job_val) in jobs {
+            let job_name = job_key.as_str().unwrap_or("<unnamed>");
+            for step in job_val
+                .get("steps")
+                .and_then(serde_yaml::Value::as_sequence)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(run) = step.get("run").and_then(serde_yaml::Value::as_str) {
+                    let step_name = step
+                        .get("name")
+                        .and_then(serde_yaml::Value::as_str)
+                        .unwrap_or("<unnamed>");
+                    ensure!(
+                        run.chars().count() <= 20_000,
+                        "consolidated CI job `{job_name}` step `{step_name}` exceeds GitHub's 20,000-character step limit (rendered {} chars)",
+                        run.chars().count()
+                    );
+                }
+            }
+        }
+    }
 
     Ok((
         GeneratedFile {
