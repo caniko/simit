@@ -1,5 +1,5 @@
 //! Opt-in Nix groups keep shared dependencies on one runner and retain each gate.
-use super::consolidation::{infer_installable_system, push_k8s_extra_setup_steps_with_context};
+use super::consolidation::{push_k8s_extra_setup_steps_with_context, resolve_installable_system};
 use super::k8s_profile::{
     K8sProfileContext, env_references_secrets, hosted_ubuntu_fallback, is_kvm_installable,
     is_oci_installable, partition_hosted_cargo_jobs_clamp_map,
@@ -90,25 +90,17 @@ pub(super) fn render_with_k8s(
     let any_classified_kvm = installables
         .iter()
         .any(|inst| is_kvm_installable(inst, &options.kvm_installables));
-    let group_is_kvm = |name: &str, members: &[String]| -> bool {
-        if members
-            .iter()
-            .any(|inst| is_kvm_installable(inst, &options.kvm_installables))
-        {
-            return true;
-        }
-        if options.kvm && !any_classified_kvm {
-            let lower = name.to_ascii_lowercase();
-            options.groups.len() == 1 || lower.contains("vm") || lower.contains("kvm")
-        } else {
-            false
-        }
+    let group_is_kvm = |members: &[String]| -> bool {
+        members.iter().any(|inst| {
+            let system = resolve_installable_system(inst, options)
+                .unwrap_or_else(|| "x86_64-linux".to_owned());
+            system == "x86_64-linux"
+                && (is_kvm_installable(inst, &options.kvm_installables)
+                    || (options.kvm && !any_classified_kvm))
+        })
     };
-    let any_k8s_kvm_group = k8s.is_some()
-        && options
-            .groups
-            .iter()
-            .any(|(name, members)| group_is_kvm(name, members));
+    let any_k8s_kvm_group =
+        k8s.is_some() && options.groups.values().any(|members| group_is_kvm(members));
     let k8s_matrix_runner = k8s.is_some();
     let env_pairs: Vec<(String, String)> = options
         .extra_env
@@ -171,7 +163,7 @@ pub(super) fn render_with_k8s(
         )
         .expect("write");
         if let Some(k8s) = k8s {
-            let is_kvm = group_is_kvm(name, members);
+            let is_kvm = group_is_kvm(members);
             if native_runners {
                 let system = options.group_system(members)?;
                 let row_runner = system_leg_runs_on(
@@ -191,7 +183,7 @@ pub(super) fn render_with_k8s(
             } else {
                 let inferred_system = members
                     .first()
-                    .and_then(|m| infer_installable_system(m))
+                    .and_then(|m| resolve_installable_system(m, options))
                     .unwrap_or_else(|| "x86_64-linux".to_owned());
                 let fallback = hosted_ubuntu_fallback(runner);
                 let row_runner = system_leg_runs_on(

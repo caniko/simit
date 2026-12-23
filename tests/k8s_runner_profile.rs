@@ -9,13 +9,15 @@ use camino::Utf8PathBuf;
 use simit::cargo::{Dependency, Package, Target};
 use simit::cli::{CiProvider, Platform, Runtime, WorkspaceStrategy};
 use simit::config::{
-    CrowCiConfig, K8sConsolidation, NixBuildConfig, ProjectConfig, RequiredGate, RunnerProfile,
+    CiComponent, CrowCiConfig, K8sConsolidation, NixBuildConfig, ProjectConfig, RequiredGate,
+    RunnerProfile,
 };
 use simit::registry::{self, FeatureStatus};
 use simit::render::ci::consolidation::{
     DefaultFeaturesMode, GateCommandKind, WorkspaceAggregateDecision,
-    analyze_workspace_aggregate_eligibility, plan_consolidated_nix_groups,
-    plan_consolidated_rust_ci, render_consolidated_rust_workflow,
+    analyze_workspace_aggregate_eligibility, compute_unconsolidated_inventory,
+    infer_installable_system, plan_consolidated_nix_groups, plan_consolidated_rust_ci,
+    render_consolidated_rust_workflow,
 };
 use simit::render::ci::k8s_profile::{
     self, CANIX_K8S_CPU_V1, CANIX_K8S_KVM_V1, CANIX_K8S_PUBLIC_V1, CANIX_K8S_V1_CATALOG,
@@ -1774,5 +1776,573 @@ fn scope3_consolidation_limits_local_ci_explicit_groups_and_preflight_exec_regre
                 "out:\n{out_written}"
             );
         }
+    }
+}
+
+#[test]
+fn pr198_review_regressions_kvm_groups_system_outputs_path_deps_single_pass_and_independent_eval() {
+    // 1. Honor global `kvm = true` for arbitrarily named groups when no explicit/automatic
+    //    installable classification partitions KVM from non-KVM groups.
+    {
+        let dir = TempDir::new().expect("tempdir");
+        fs::write(dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").expect("flake.nix");
+        fs::write(
+            dir.path().join("simit.toml"),
+            r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+nix_builds = [
+  ".#integration",
+  ".#regression",
+]
+
+[ci.nix_build]
+only = true
+kvm = true
+capture_results = true
+
+[ci.nix_build.groups]
+integration = [".#integration"]
+regression = [".#regression"]
+"#,
+        )
+        .expect("write simit.toml");
+
+        let out = common::simit()
+            .current_dir(dir.path())
+            .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+            .output()
+            .expect("init ci");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/nix-builds.yaml"))
+            .expect("read nix-builds.yaml");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&wf).expect("parse nix-builds yaml");
+        let includes = parsed["jobs"]["build"]["strategy"]["matrix"]["include"]
+            .as_sequence()
+            .expect("matrix include");
+        assert_eq!(includes.len(), 2);
+        for row in includes {
+            let group = row["group"].as_str().expect("group name");
+            let runner = row["runner"].as_str().expect("runner expr");
+            let kvm = row["kvm"].as_str().expect("kvm flag");
+            assert!(
+                runner.contains(CANIX_K8S_KVM_V1.label),
+                "group {group} must route to KVM pool when global kvm=true without narrower partition: {runner}"
+            );
+            assert_eq!(
+                kvm, "true",
+                "group {group} must preserve matrix.kvm=true for hosted fallback"
+            );
+        }
+
+        // Explicit `kvm_installables` provides a narrower partition: only `integration` gets KVM.
+        fs::write(
+            dir.path().join("simit.toml"),
+            r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+nix_builds = [
+  ".#integration",
+  ".#regression",
+]
+
+[ci.nix_build]
+only = true
+kvm = true
+kvm_installables = [".#integration"]
+capture_results = true
+
+[ci.nix_build.groups]
+integration = [".#integration"]
+regression = [".#regression"]
+"#,
+        )
+        .expect("write narrowed simit.toml");
+        let narrowed = common::simit()
+            .current_dir(dir.path())
+            .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+            .output()
+            .expect("init ci narrowed");
+        assert!(
+            narrowed.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&narrowed.stderr)
+        );
+        let wf2 = fs::read_to_string(dir.path().join(".github/workflows/nix-builds.yaml"))
+            .expect("read narrowed nix-builds.yaml");
+        let parsed2: serde_yaml::Value = serde_yaml::from_str(&wf2).expect("parse narrowed yaml");
+        let includes2 = parsed2["jobs"]["build"]["strategy"]["matrix"]["include"]
+            .as_sequence()
+            .expect("narrowed include");
+        for row in includes2 {
+            let group = row["group"].as_str().expect("group");
+            let runner = row["runner"].as_str().expect("runner");
+            let kvm = row["kvm"].as_str().expect("kvm");
+            if group == "integration" {
+                assert!(runner.contains(CANIX_K8S_KVM_V1.label));
+                assert_eq!(kvm, "true");
+            } else {
+                assert!(runner.contains(CANIX_K8S_CPU_V1.label));
+                assert_eq!(kvm, "false");
+            }
+        }
+    }
+
+    // 2. Recognize every supported system-qualified output (`formatter`, `defaultPackage`,
+    //    `devShell`, `ociImages`, `dockerImages`) before consolidated grouping & native rendering.
+    {
+        assert_eq!(
+            infer_installable_system(".#formatter.x86_64-linux").as_deref(),
+            Some("x86_64-linux")
+        );
+        assert_eq!(
+            infer_installable_system(".#formatter.aarch64-darwin").as_deref(),
+            Some("aarch64-darwin")
+        );
+        assert_eq!(
+            infer_installable_system(".#defaultPackage.x86_64-linux").as_deref(),
+            Some("x86_64-linux")
+        );
+        assert_eq!(
+            infer_installable_system(".#devShell.aarch64-darwin").as_deref(),
+            Some("aarch64-darwin")
+        );
+        assert_eq!(
+            infer_installable_system(".#ociImages.x86_64-linux.app").as_deref(),
+            Some("x86_64-linux")
+        );
+        assert_eq!(
+            infer_installable_system(".#dockerImages.aarch64-darwin.app").as_deref(),
+            Some("aarch64-darwin")
+        );
+
+        let installables = vec![
+            ".#formatter.x86_64-linux".to_owned(),
+            ".#formatter.aarch64-darwin".to_owned(),
+            ".#defaultPackage.x86_64-linux".to_owned(),
+            ".#devShell.aarch64-darwin".to_owned(),
+            ".#ociImages.x86_64-linux.app".to_owned(),
+            ".#dockerImages.aarch64-darwin.app".to_owned(),
+        ];
+        let mut nb = NixBuildConfig::default();
+        nb.system_runners
+            .insert("x86_64-linux".to_owned(), "ubuntu-24.04".to_owned());
+        nb.system_runners
+            .insert("aarch64-darwin".to_owned(), "macos-15".to_owned());
+        let planned =
+            plan_consolidated_nix_groups(&installables, &nb).expect("plan multi-output systems");
+        assert_eq!(planned.groups["nix-cpu-x86_64-linux"].len(), 3);
+        assert_eq!(planned.groups["nix-cpu-aarch64-darwin"].len(), 3);
+
+        let dir = TempDir::new().expect("tempdir");
+        fs::write(dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").expect("flake.nix");
+        fs::write(
+            dir.path().join("simit.toml"),
+            r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+k8s_consolidation = "consolidated"
+nix_builds = [
+  ".#formatter.x86_64-linux",
+  ".#formatter.aarch64-darwin",
+  ".#defaultPackage.x86_64-linux",
+  ".#devShell.aarch64-darwin",
+  ".#ociImages.x86_64-linux.app",
+  ".#dockerImages.aarch64-darwin.app",
+]
+
+[ci.nix_build]
+only = true
+capture_results = true
+
+[ci.nix_build.system_runners]
+x86_64-linux = "ubuntu-24.04"
+aarch64-darwin = "macos-15"
+"#,
+        )
+        .expect("write simit.toml");
+        let out = common::simit()
+            .current_dir(dir.path())
+            .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+            .output()
+            .expect("init ci native formatter");
+        assert!(
+            out.status.success(),
+            "mixed system outputs should render cleanly after consolidation: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let wf = fs::read_to_string(dir.path().join(".github/workflows/nix-builds.yaml"))
+            .expect("read nix-builds.yaml");
+        assert!(wf.contains("group: \"nix-cpu-x86_64-linux\""));
+        assert!(wf.contains("group: \"nix-cpu-aarch64-darwin\""));
+    }
+
+    // 3. Include non-workspace path dependencies in the feature-unification proof.
+    {
+        let mut member_a = sample_package("member-a", BTreeMap::new(), false, false, None);
+        member_a.dependencies.push(Dependency {
+            name: "shared-outside".to_owned(),
+            source: None,
+            path: Some(Utf8PathBuf::from("/workspace/excluded/shared-outside")),
+            kind: None,
+            optional: false,
+            uses_default_features: true,
+            features: vec!["feat-a".to_owned()],
+            target: None,
+            rename: None,
+            req: None,
+        });
+        let mut member_b = sample_package("member-b", BTreeMap::new(), false, false, None);
+        member_b.dependencies.push(Dependency {
+            name: "shared-outside".to_owned(),
+            source: None,
+            path: Some(Utf8PathBuf::from("/workspace/excluded/shared-outside")),
+            kind: None,
+            optional: false,
+            uses_default_features: true,
+            features: vec!["feat-b".to_owned()],
+            target: None,
+            rename: None,
+            req: None,
+        });
+        let opts = CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            k8s_consolidation: K8sConsolidation::Consolidated,
+            all_features: false,
+            ..CiOptions::default()
+        };
+        assert!(
+            matches!(
+                analyze_workspace_aggregate_eligibility(&[member_a.clone(), member_b], &opts),
+                WorkspaceAggregateDecision::SequentialPackages { .. }
+            ),
+            "divergent features on an excluded path dependency must retain sequential -p execution"
+        );
+
+        // Identical non-workspace path dependency features remain eligible for --workspace.
+        let mut member_b_same = sample_package("member-b", BTreeMap::new(), false, false, None);
+        member_b_same.dependencies.push(Dependency {
+            name: "shared-outside".to_owned(),
+            source: None,
+            path: Some(Utf8PathBuf::from("../../excluded/shared-outside")),
+            kind: None,
+            optional: false,
+            uses_default_features: true,
+            features: vec!["feat-a".to_owned()],
+            target: None,
+            rename: None,
+            req: None,
+        });
+        assert_eq!(
+            analyze_workspace_aggregate_eligibility(&[member_a, member_b_same], &opts),
+            WorkspaceAggregateDecision::WorkspaceAggregate
+        );
+
+        // Intra-workspace feature-free path dependency remains eligible for --workspace.
+        let mut ws_a = sample_package("ws-a", BTreeMap::new(), false, false, None);
+        ws_a.dependencies.push(Dependency {
+            name: "ws-b".to_owned(),
+            source: None,
+            path: Some(Utf8PathBuf::from("../ws-b")),
+            kind: None,
+            optional: false,
+            uses_default_features: true,
+            features: Vec::new(),
+            target: None,
+            rename: None,
+            req: None,
+        });
+        let ws_b = sample_package("ws-b", BTreeMap::new(), false, false, None);
+        assert_eq!(
+            analyze_workspace_aggregate_eligibility(&[ws_a, ws_b], &opts),
+            WorkspaceAggregateDecision::WorkspaceAggregate
+        );
+    }
+
+    // 4. Preserve non-bailing single-pass behavior across repository checks and all
+    //    qualification batches (both single-batch and multi-batch) while keeping the
+    //    terminal gate-outcome assertion.
+    {
+        let k8s = K8sProfileContext::new(
+            RunnerProfile::CanixK8sV1,
+            K8sConsolidation::Consolidated,
+            false,
+        );
+        let single_batch_pkgs = vec![sample_package("solo", BTreeMap::new(), false, false, None)];
+        let sp_opts = CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            k8s_consolidation: K8sConsolidation::Consolidated,
+            single_pass: true,
+            with_audit: true,
+            ..CiOptions::default()
+        };
+        let (single_wf, _) = render_consolidated_rust_workflow(
+            &single_batch_pkgs,
+            SelfCheckOptions {
+                enabled: false,
+                release: false,
+                runner_override: None,
+                windows_runner_override: None,
+                packages: &[],
+                workspace: true,
+            },
+            &default_runners("ubuntu-latest"),
+            &sp_opts,
+            k8s,
+        )
+        .expect("single-batch single-pass workflow");
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&single_wf.content).expect("parse single-batch yaml");
+        let steps = parsed["jobs"]["test"]["steps"]
+            .as_sequence()
+            .expect("test steps");
+        for name in [
+            "Format check",
+            "Check flake",
+            "Run consolidated workspace qualification gates",
+        ] {
+            let step = steps
+                .iter()
+                .find(|s| s["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing step {name}"));
+            assert_eq!(
+                step["continue-on-error"].as_bool(),
+                Some(true),
+                "step {name} must set continue-on-error: true in single-pass mode"
+            );
+            assert!(
+                step["id"].as_str().is_some(),
+                "step {name} must have an explicit step id in single-pass mode"
+            );
+        }
+        let finalizer = steps
+            .iter()
+            .find(|s| s["name"].as_str() == Some("Finalize single-pass steps"))
+            .expect("Finalize single-pass steps");
+        assert_eq!(finalizer["if"].as_str(), Some("always()"));
+        let assert_step = steps
+            .iter()
+            .find(|s| s["name"].as_str() == Some("Assert all consolidated gate outcomes"))
+            .expect("Assert all consolidated gate outcomes");
+        assert_eq!(assert_step["if"].as_str(), Some("${{ !cancelled() }}"));
+
+        // Multi-batch single-pass: batch 1 and subsequent batches all run non-bailing.
+        let many_pkgs: Vec<Package> = (0..40)
+            .map(|i| {
+                sample_package(
+                    &format!("sp-member-{i:02}-with-extra-long-crate-identifier"),
+                    BTreeMap::from([
+                        ("default".to_owned(), vec!["std".to_owned()]),
+                        ("std".to_owned(), vec![]),
+                    ]),
+                    true,
+                    true,
+                    Some("1.88"),
+                )
+            })
+            .collect();
+        let many_opts = CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            k8s_consolidation: K8sConsolidation::Consolidated,
+            single_pass: true,
+            with_nextest: true,
+            with_docs: true,
+            with_msrv: true,
+            ..CiOptions::default()
+        };
+        let (many_wf, _) = render_consolidated_rust_workflow(
+            &many_pkgs,
+            SelfCheckOptions {
+                enabled: false,
+                release: false,
+                runner_override: None,
+                windows_runner_override: None,
+                packages: &[],
+                workspace: true,
+            },
+            &default_runners("ubuntu-latest"),
+            &many_opts,
+            k8s,
+        )
+        .expect("multi-batch single-pass workflow");
+        let parsed_many: serde_yaml::Value =
+            serde_yaml::from_str(&many_wf.content).expect("parse multi-batch yaml");
+        let many_steps = parsed_many["jobs"]["test"]["steps"]
+            .as_sequence()
+            .expect("many steps");
+        let batch_steps: Vec<&serde_yaml::Value> = many_steps
+            .iter()
+            .filter(|s| {
+                s["name"].as_str().is_some_and(|n| {
+                    n.starts_with("Run consolidated workspace qualification gates (batch ")
+                })
+            })
+            .collect();
+        assert!(
+            batch_steps.len() >= 2,
+            "expected multi-batch workflow, got {}",
+            batch_steps.len()
+        );
+        for batch in batch_steps {
+            assert_eq!(
+                batch["continue-on-error"].as_bool(),
+                Some(true),
+                "batch {:?} must set continue-on-error: true",
+                batch["name"]
+            );
+            assert!(batch["id"].as_str().is_some());
+        }
+        assert!(many_wf.content.contains("Finalize single-pass steps"));
+        assert!(
+            many_wf
+                .content
+                .contains("Assert all consolidated gate outcomes")
+        );
+    }
+
+    // 5. Retain independent flake evaluation during consolidation even when
+    //    `nix_flake_check = false`, and track it in before/after inventories.
+    {
+        let pkgs = vec![sample_package(
+            "eval-pkg",
+            BTreeMap::new(),
+            false,
+            false,
+            None,
+        )];
+        for components in [vec![], vec![CiComponent::FlakeEvaluation]] {
+            let opts = CiOptions {
+                runner_profile: Some(RunnerProfile::CanixK8sV1),
+                k8s_consolidation: K8sConsolidation::Consolidated,
+                independent_lanes: true,
+                nix_flake_check: false,
+                k8s_kvm_primary: true,
+                components,
+                ..CiOptions::default()
+            };
+            let unconsolidated = compute_unconsolidated_inventory(
+                &pkgs,
+                &opts,
+                false,
+                &[],
+                &NixBuildConfig::default(),
+            );
+            assert!(
+                unconsolidated
+                    .gates
+                    .iter()
+                    .any(|g| { g.command_kind == GateCommandKind::FlakeCheck && !g.include_tests }),
+                "unconsolidated inventory must retain independent flake evaluation gate"
+            );
+            assert!(
+                !unconsolidated
+                    .gates
+                    .iter()
+                    .any(|g| g.command_kind == GateCommandKind::FlakeCheck && g.include_tests),
+                "realization must remain disabled when nix_flake_check = false"
+            );
+            let (wf, plan) = render_consolidated_rust_workflow(
+                &pkgs,
+                SelfCheckOptions {
+                    enabled: false,
+                    release: false,
+                    runner_override: None,
+                    windows_runner_override: None,
+                    packages: &[],
+                    workspace: true,
+                },
+                &default_runners("ubuntu-latest"),
+                &opts,
+                K8sProfileContext::new(
+                    RunnerProfile::CanixK8sV1,
+                    K8sConsolidation::Consolidated,
+                    false,
+                ),
+            )
+            .expect("independent evaluation consolidated workflow");
+            assert!(
+                plan.after_inventory
+                    .gates
+                    .iter()
+                    .any(|g| g.command_kind == GateCommandKind::FlakeCheck && !g.include_tests)
+            );
+            assert!(
+                wf.content
+                    .contains("nix flake check --no-build --all-systems --no-update-lock-file"),
+                "consolidated workflow must retain independent flake evaluation:\n{}",
+                wf.content
+            );
+            assert!(
+                !wf.content.contains("Realize complete flake checks"),
+                "realization step must not be emitted when nix_flake_check = false"
+            );
+            assert!(
+                !wf.content.contains(CANIX_K8S_KVM_V1.label),
+                "evaluation-only independent lanes must not schedule on KVM pool"
+            );
+        }
+
+        // When nix_flake_check = true with independent_lanes = true, retain BOTH
+        // evaluation (--no-build --all-systems) and realization.
+        let both_opts = CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            k8s_consolidation: K8sConsolidation::Consolidated,
+            independent_lanes: true,
+            nix_flake_check: true,
+            ..CiOptions::default()
+        };
+        let (both_wf, both_plan) = render_consolidated_rust_workflow(
+            &pkgs,
+            SelfCheckOptions {
+                enabled: false,
+                release: false,
+                runner_override: None,
+                windows_runner_override: None,
+                packages: &[],
+                workspace: true,
+            },
+            &default_runners("ubuntu-latest"),
+            &both_opts,
+            K8sProfileContext::new(
+                RunnerProfile::CanixK8sV1,
+                K8sConsolidation::Consolidated,
+                false,
+            ),
+        )
+        .expect("independent eval + realize consolidated workflow");
+        assert!(
+            both_wf
+                .content
+                .contains("nix flake check --no-build --all-systems --no-update-lock-file")
+        );
+        assert!(
+            both_wf
+                .content
+                .contains("nix flake check --no-update-lock-file")
+        );
+        assert!(
+            both_plan
+                .after_inventory
+                .gates
+                .iter()
+                .any(|g| g.command_kind == GateCommandKind::FlakeCheck && !g.include_tests)
+        );
+        assert!(
+            both_plan
+                .after_inventory
+                .gates
+                .iter()
+                .any(|g| g.command_kind == GateCommandKind::FlakeCheck && g.include_tests)
+        );
     }
 }

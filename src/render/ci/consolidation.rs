@@ -203,6 +203,29 @@ pub enum WorkspaceAggregateDecision {
     SequentialPackages { reasons: Vec<String> },
 }
 
+fn clean_utf8_path(path: &camino::Utf8Path) -> camino::Utf8PathBuf {
+    use camino::Utf8Component;
+    let mut parts: Vec<Utf8Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Utf8Component::CurDir => {}
+            Utf8Component::ParentDir => match parts.last() {
+                Some(Utf8Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Utf8Component::RootDir) => {}
+                _ => parts.push(component),
+            },
+            _ => parts.push(component),
+        }
+    }
+    let mut cleaned = camino::Utf8PathBuf::new();
+    for part in parts {
+        cleaned.push(part.as_str());
+    }
+    cleaned
+}
+
 /// Prove whether `--workspace` produces identical Cargo feature activation and
 /// gate coverage as per-member `-p` execution.
 pub fn analyze_workspace_aggregate_eligibility(
@@ -262,10 +285,26 @@ pub fn analyze_workspace_aggregate_eligibility(
     }
 
     if packages.len() > 1 {
-        type NormalizedExtDep = (String, Option<String>, Option<String>, bool, Vec<String>);
+        type NormalizedDep = (
+            String,
+            Option<String>,
+            Option<camino::Utf8PathBuf>,
+            Option<String>,
+            Option<String>,
+            bool,
+            Vec<String>,
+        );
+        let workspace_member_dirs: BTreeSet<(String, camino::Utf8PathBuf)> = packages
+            .iter()
+            .filter_map(|pkg| {
+                pkg.manifest_path
+                    .parent()
+                    .map(|dir| (pkg.name.clone(), clean_utf8_path(dir)))
+            })
+            .collect();
         let mut any_optional_features = false;
         let mut any_dep_feature_edge = false;
-        let mut external_dep_sets: Vec<BTreeSet<NormalizedExtDep>> =
+        let mut external_dep_sets: Vec<BTreeSet<NormalizedDep>> =
             Vec::with_capacity(packages.len());
         let first_lib = packages.first().is_some_and(Package::has_library_target);
         let first_bin = packages.first().is_some_and(Package::has_binary_target);
@@ -275,17 +314,43 @@ pub fn analyze_workspace_aggregate_eligibility(
             if pkg.has_any_feature() {
                 any_optional_features = true;
             }
+            let pkg_dir = pkg.manifest_path.parent().map(clean_utf8_path);
             let mut pkg_ext_deps = BTreeSet::new();
             for dep in &pkg.dependencies {
                 if dep.optional || !dep.uses_default_features || dep.target.is_some() {
                     any_dep_feature_edge = true;
                 }
-                if dep.path.is_none() {
-                    let mut sorted_feats = dep.features.clone();
-                    sorted_feats.sort();
-                    sorted_feats.dedup();
+                let mut sorted_feats = dep.features.clone();
+                sorted_feats.sort();
+                sorted_feats.dedup();
+                if let Some(dep_path) = &dep.path {
+                    let resolved_path = if dep_path.is_absolute() {
+                        clean_utf8_path(dep_path)
+                    } else if let Some(dir) = &pkg_dir {
+                        clean_utf8_path(&dir.join(dep_path))
+                    } else {
+                        clean_utf8_path(dep_path)
+                    };
+                    if workspace_member_dirs.contains(&(dep.name.clone(), resolved_path.clone())) {
+                        if !sorted_feats.is_empty() {
+                            any_dep_feature_edge = true;
+                        }
+                    } else {
+                        pkg_ext_deps.insert((
+                            dep.name.clone(),
+                            dep.source.clone(),
+                            Some(resolved_path),
+                            dep.req.clone(),
+                            dep.kind.clone(),
+                            dep.uses_default_features,
+                            sorted_feats,
+                        ));
+                    }
+                } else {
                     pkg_ext_deps.insert((
                         dep.name.clone(),
+                        dep.source.clone(),
+                        None,
                         dep.req.clone(),
                         dep.kind.clone(),
                         dep.uses_default_features,
@@ -299,9 +364,10 @@ pub fn analyze_workspace_aggregate_eligibility(
             }
         }
 
-        // With `--no-deps` metadata, disjoint external dependencies can pull in
-        // different transitive features that unify under `--workspace`. Require
-        // identical normalized external dependency sets across all members.
+        // With `--no-deps` metadata, disjoint external or non-workspace path
+        // dependencies can pull in different transitive features that unify
+        // under `--workspace`. Require identical normalized dependency sets
+        // across all members.
         let any_divergent_external_deps = external_dep_sets
             .first()
             .is_some_and(|first| external_dep_sets.iter().skip(1).any(|set| set != first));
@@ -314,7 +380,7 @@ pub fn analyze_workspace_aggregate_eligibility(
         }
         if any_dep_feature_edge || any_divergent_external_deps {
             reasons.push(
-                "workspace members have optional, no-default-features, target-conditional, or non-identical external dependency graphs that can unify transitive features under --workspace"
+                "workspace members have optional, no-default-features, target-conditional, or non-identical external or non-workspace path dependency graphs that can unify transitive features under --workspace"
                     .to_owned(),
             );
         }
@@ -373,7 +439,7 @@ fn capabilities_for_nix_installable(
     any_classified_kvm: bool,
 ) -> BTreeSet<GateCapability> {
     let mut caps = BTreeSet::new();
-    let system = infer_installable_system(installable);
+    let system = resolve_installable_system(installable, nix_build);
     match system.as_deref() {
         Some("aarch64-linux") => {
             caps.insert(GateCapability::LinuxAarch64);
@@ -405,27 +471,45 @@ fn capabilities_for_nix_installable(
 pub fn infer_installable_system(installable: &str) -> Option<String> {
     let (_, attr) = installable.split_once('#')?;
     let attr = attr.split_once('^').map_or(attr, |(path, _)| path);
-    let mut parts = attr.split('.');
+    let mut parts = attr.splitn(3, '.');
     let root = parts.next()?;
-    if matches!(
-        root,
-        "checks"
-            | "packages"
-            | "devShells"
-            | "apps"
-            | "nixosTests"
-            | "hydraJobs"
-            | "legacyPackages"
-    ) {
-        let system = parts.next()?;
-        if matches!(
+    let system = parts.next()?;
+    let name = parts.next();
+    let valid_output = match root {
+        "checks" | "packages" | "legacyPackages" | "devShells" | "apps" | "nixosTests"
+        | "hydraJobs" | "ociImages" | "dockerImages" => name.is_some_and(|n| !n.is_empty()),
+        "formatter" | "defaultPackage" | "devShell" => name.is_none(),
+        _ => false,
+    };
+    if valid_output
+        && matches!(
             system,
-            "x86_64-linux" | "aarch64-linux" | "aarch64-darwin" | "x86_64-darwin"
-        ) {
-            return Some(system.to_owned());
-        }
+            "x86_64-linux"
+                | "aarch64-linux"
+                | "aarch64-darwin"
+                | "x86_64-darwin"
+                | "i686-linux"
+                | "armv7l-linux"
+                | "riscv64-linux"
+                | "x86_64-windows"
+                | "aarch64-windows"
+        )
+    {
+        return Some(system.to_owned());
     }
     None
+}
+
+pub(super) fn resolve_installable_system(
+    installable: &str,
+    nix_build: &NixBuildConfig,
+) -> Option<String> {
+    if !nix_build.system_runners.is_empty()
+        && let Ok(system) = nix_build.installable_system(installable)
+    {
+        return Some(system.to_owned());
+    }
+    infer_installable_system(installable)
 }
 
 fn effective_package_features(package: &Package, options: &CiOptions) -> BTreeSet<String> {
@@ -523,7 +607,38 @@ fn append_rust_repo_gates(
                 trigger_event,
             });
         }
-        if options.flake_check_command().is_some() {
+        if options.independent_lanes {
+            if super::independent_lanes::evaluation_enabled(Runtime::Nix, options) {
+                inventory.insert(GateKey {
+                    package: None,
+                    features: BTreeSet::new(),
+                    default_features_mode: DefaultFeaturesMode::NotApplicable,
+                    target: "flake".to_owned(),
+                    toolchain: "nix".to_owned(),
+                    command_kind: GateCommandKind::FlakeCheck,
+                    include_tests: false,
+                    nix_installable: None,
+                    required_capabilities: cpu_caps(),
+                    trigger_event,
+                });
+            }
+            if super::independent_lanes::realization_enabled(options) {
+                inventory.insert(GateKey {
+                    package: None,
+                    features: BTreeSet::new(),
+                    default_features_mode: DefaultFeaturesMode::NotApplicable,
+                    target: "flake".to_owned(),
+                    toolchain: "nix".to_owned(),
+                    command_kind: GateCommandKind::FlakeCheck,
+                    include_tests: true,
+                    nix_installable: None,
+                    required_capabilities: cpu_caps(),
+                    trigger_event,
+                });
+            }
+        } else if options.om_ci != OmCiMode::Replace
+            && let Some(command) = options.flake_check_command()
+        {
             inventory.insert(GateKey {
                 package: None,
                 features: BTreeSet::new(),
@@ -531,7 +646,7 @@ fn append_rust_repo_gates(
                 target: "flake".to_owned(),
                 toolchain: "nix".to_owned(),
                 command_kind: GateCommandKind::FlakeCheck,
-                include_tests: options.flake_check_command() == Some("nix flake check"),
+                include_tests: command == "nix flake check",
                 nix_installable: None,
                 required_capabilities: cpu_caps(),
                 trigger_event,
@@ -831,8 +946,8 @@ pub fn append_nix_installable_gates(
     for installable in nix_builds {
         let caps =
             capabilities_for_nix_installable(installable, nix_build_config, any_classified_kvm);
-        let target =
-            infer_installable_system(installable).unwrap_or_else(|| "x86_64-linux".to_owned());
+        let target = resolve_installable_system(installable, nix_build_config)
+            .unwrap_or_else(|| "x86_64-linux".to_owned());
         let is_test = installable.contains("#checks.")
             || installable.contains("#nixosTests.")
             || is_kvm_installable(installable, &nix_build_config.kvm_installables);
@@ -1379,11 +1494,18 @@ pub fn plan_consolidated_nix_groups(
     let any_explicit_or_named_kvm = installables
         .iter()
         .any(|inst| is_kvm_installable(inst, &base.kvm_installables));
-    let installable_is_kvm = |inst: &str| -> bool {
-        let system = infer_installable_system(inst).unwrap_or_else(|| "x86_64-linux".to_owned());
-        system == "x86_64-linux"
+    let resolve_system = |inst: &str| -> Result<String> {
+        if base.system_runners.is_empty() {
+            Ok(infer_installable_system(inst).unwrap_or_else(|| "x86_64-linux".to_owned()))
+        } else {
+            Ok(base.installable_system(inst)?.to_owned())
+        }
+    };
+    let installable_is_kvm = |inst: &str| -> Result<bool> {
+        let system = resolve_system(inst)?;
+        Ok(system == "x86_64-linux"
             && (is_kvm_installable(inst, &base.kvm_installables)
-                || (base.kvm && !any_explicit_or_named_kvm))
+                || (base.kvm && !any_explicit_or_named_kvm)))
     };
 
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1391,15 +1513,13 @@ pub fn plan_consolidated_nix_groups(
     if base.groups.is_empty() {
         let mut buckets: BTreeMap<(String, bool), Vec<String>> = BTreeMap::new();
         for inst in installables {
-            let system =
-                infer_installable_system(inst).unwrap_or_else(|| "x86_64-linux".to_owned());
-            let is_kvm = installable_is_kvm(inst);
+            let system = resolve_system(inst)?;
+            let is_kvm = installable_is_kvm(inst)?;
             buckets
                 .entry((system, is_kvm))
                 .or_default()
                 .push(inst.clone());
         }
-
         let systems: BTreeSet<&str> = buckets.keys().map(|(sys, _)| sys.as_str()).collect();
         let multi_system = systems.len() > 1 || !base.system_runners.is_empty();
 
@@ -1422,10 +1542,15 @@ pub fn plan_consolidated_nix_groups(
         base.validate_groups(installables)?;
         let existing_names: BTreeSet<String> = base.groups.keys().cloned().collect();
         for (name, members) in &base.groups {
-            let (kvm_members, ordinary_members): (Vec<String>, Vec<String>) = members
-                .iter()
-                .cloned()
-                .partition(|inst| installable_is_kvm(inst));
+            let mut kvm_members = Vec::new();
+            let mut ordinary_members = Vec::new();
+            for inst in members {
+                if installable_is_kvm(inst)? {
+                    kvm_members.push(inst.clone());
+                } else {
+                    ordinary_members.push(inst.clone());
+                }
+            }
             if kvm_members.is_empty() {
                 groups.insert(name.clone(), ordinary_members);
             } else if ordinary_members.is_empty() {
@@ -1487,7 +1612,10 @@ pub fn render_consolidated_rust_workflow(
         k8s.profile == RunnerProfile::CanixK8sV1,
         "consolidated K8s Rust workflow requires runner_profile = \"canix-k8s-v1\""
     );
-    let plan = plan_consolidated_rust_ci(packages, options, self_check.enabled)?;
+    let mut repo_options = options.clone();
+    repo_options.repository_checks = true;
+    repo_options.package_scoped = false;
+    let plan = plan_consolidated_rust_ci(packages, &repo_options, self_check.enabled)?;
     let representative = packages
         .iter()
         .find(|pkg| !options.exclude_packages.contains(&pkg.name))
@@ -1504,8 +1632,12 @@ pub fn render_consolidated_rust_workflow(
     let job_k8s = (!legacy_docker_primary).then_some(k8s);
     let primary_needs_kvm = job_k8s.is_some()
         && options.k8s_kvm_primary
-        && options.flake_check_command() == Some("nix flake check");
-
+        && if options.independent_lanes {
+            super::independent_lanes::realization_enabled(&repo_options)
+        } else {
+            options.om_ci != OmCiMode::Replace
+                && repo_options.flake_check_command() == Some("nix flake check")
+        };
     let hosted_fallback = hosted_ubuntu_fallback(&runners.ci);
     let job_runs_on = if let Some(job_k8s) = job_k8s {
         if primary_needs_kvm {
@@ -1636,25 +1768,36 @@ pub fn render_consolidated_rust_workflow(
         }
     }
 
-    // Repository-wide checks (executed once inside the warm pod).
-    let mut repo_options = options.clone();
-    repo_options.repository_checks = true;
-    repo_options.package_scoped = false;
+    // Repository-wide checks, qualification batches, and self-checks (executed
+    // once inside the warm pod). When `single_pass = true`, wrap all check
+    // steps with `apply_single_pass_job_steps` so every check runs non-bailing
+    // and fails closed at the terminal finalizer before NAR quarantine.
+    let mut check_steps = String::new();
     if options.check_command.is_none() {
         write!(
-            workflow,
+            check_steps,
             "      - name: Format check\n        run: |\n          # shellcheck disable=SC2016\n          {NIX_FORMAT_COMMAND}\n\n"
         )
         .expect("write");
-        push_quality_ci_steps(&mut workflow, Runtime::Nix, &repo_options);
+        push_quality_ci_steps(&mut check_steps, Runtime::Nix, &repo_options);
     }
-    super::push_nix_check_steps(&mut workflow, &repo_options);
+    if options.independent_lanes {
+        super::push_flake_wiring_check_step(&mut check_steps, &repo_options);
+        if super::independent_lanes::evaluation_enabled(Runtime::Nix, &repo_options) {
+            check_steps.push_str(super::independent_lanes::EVALUATION_STEP);
+        }
+        if super::independent_lanes::realization_enabled(&repo_options) {
+            check_steps.push_str(super::independent_lanes::REALIZATION_STEP);
+        }
+    } else {
+        super::push_nix_check_steps(&mut check_steps, &repo_options);
+    }
     if options.om_ci != OmCiMode::Off {
-        push_om_ci_step(&mut workflow, &repo_options);
+        push_om_ci_step(&mut check_steps, &repo_options);
     }
     if options.with_nextest && options.check_command.is_none() && options.om_ci != OmCiMode::Replace
     {
-        workflow.push_str(
+        check_steps.push_str(
             "      - name: Check nextest tool\n        run: nix develop -c cargo-nextest --version\n\n",
         );
     }
@@ -1686,39 +1829,43 @@ pub fn render_consolidated_rust_workflow(
         let total_run = run_batches.len();
         for (idx, body) in run_batches.into_iter().enumerate() {
             if total_run == 1 {
-                workflow.push_str(
+                check_steps.push_str(
                     "      - name: Run consolidated workspace qualification gates\n        shell: bash\n        run: |\n",
                 );
             } else {
                 writeln!(
-                    workflow,
+                    check_steps,
                     "      - name: Run consolidated workspace qualification gates (batch {}/{total_run})",
                     idx + 1
                 )
                 .expect("write");
-                if idx > 0 {
+                if idx > 0 && !options.single_pass {
                     writeln!(
-                        workflow,
+                        check_steps,
                         "        if: {}",
                         StepCondition::NotCancelled.wrapped()
                     )
                     .expect("write");
                 }
-                workflow.push_str("        shell: bash\n        run: |\n");
+                check_steps.push_str("        shell: bash\n        run: |\n");
             }
-            workflow.push_str(&body);
+            check_steps.push_str(&body);
         }
     }
     if self_check.enabled {
         push_self_check_steps(
-            &mut workflow,
+            &mut check_steps,
             Platform::Github,
             Runtime::Nix,
             self_check,
             &repo_options,
         );
     }
-
+    if options.single_pass {
+        workflow.push_str(&super::apply_single_pass_job_steps(&check_steps));
+    } else {
+        workflow.push_str(&check_steps);
+    }
     // Final check step asserting that every planned gate outcome was recorded
     // and passed (failing hard if any gate outcome is absent or non-pass).
     if !plan.recorded_steps.is_empty() {

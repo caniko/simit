@@ -1029,3 +1029,229 @@ fn offload_migrate_accepts_canonicalized_harbor_projection_via_symlinked_repo_pa
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("-jobs = 2"), "stdout: {stdout}");
 }
+
+#[test]
+fn offload_migrate_preserves_envrc_literals_and_requires_active_harbor_shell_for_cargo_dedup() {
+    // 1. Heredoc bodies, multiline quoted values, and single-line string arguments containing
+    //    directive-like text must NEVER be rewritten as executable statements.
+    let lit_dir = TempDir::new().expect("lit tempdir");
+    init_git_repo(lit_dir.path());
+    let lit_envrc = r#"strict_env
+cat <<'EOF' > /tmp/sample.envrc
+watch_file ../nix-opencode-lsp/lib/default.nix
+use flake github:caniko/harbor-rs#opencode-lsp
+NIX_CONFIG="min-free = 0"
+PATH_add /nix/store/y4kyrkixvskwqyjmpxpprs4iranhlpyc-rust-default-1.96.0/bin
+export RUSTC_WRAPPER=""
+EOF
+export DOC="example:
+use flake github:caniko/harbor-rs#opencode-lsp
+"
+MSG='
+use flake github:caniko/harbor-rs#opencode-lsp
+'
+echo "run use flake github:caniko/harbor-rs#opencode-lsp"
+export NOTE="run use flake github:caniko/harbor-rs#opencode-lsp"
+use flake .
+"#;
+    fs::write(lit_dir.path().join(".envrc"), lit_envrc).expect("write literal .envrc");
+    commit_all(lit_dir.path(), "initial");
+    let lit_plan = plan_offload_migration(lit_dir.path(), true).expect("plan literals");
+    assert!(
+        !lit_plan.has_pending_edits(),
+        "literal heredocs and quoted values must not emit edits, diff:\n{}",
+        lit_plan.render_diff()
+    );
+    assert!(
+        lit_plan.findings.is_empty(),
+        "unexpected findings: {:?}",
+        lit_plan.findings
+    );
+
+    // When a real executable directive sits beside heredoc/quoted literals, ONLY the executable
+    // statement is removed while every literal line stays intact.
+    let mixed_dir = TempDir::new().expect("mixed tempdir");
+    init_git_repo(mixed_dir.path());
+    let mixed_envrc =
+        format!("{lit_envrc}use flake git+https://github.com/caniko/harbor-rs.git#opencode-lsp\n");
+    fs::write(mixed_dir.path().join(".envrc"), &mixed_envrc).expect("write mixed .envrc");
+    commit_all(mixed_dir.path(), "initial");
+    let mixed_plan = plan_offload_migration(mixed_dir.path(), true).expect("plan mixed");
+    assert_eq!(mixed_plan.edits.len(), 1);
+    assert_eq!(mixed_plan.edits[0].after_content, lit_envrc);
+
+    // 2. Unused `inputs.harbor-rs`, package-only `mkToolchain`, plain `pkgs.mkShell`,
+    //    non-selected Harbor shells, and `rsHarborCargoConfig = false` must NOT delete
+    //    project Cargo debug or linker settings when `harbor-rs` CLI is absent.
+    let sample_cargo = "[profile.dev]\ndebug = \"line-tables-only\"\nsplit-debuginfo = \"unpacked\"\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"gcc\"\n";
+    for (label, flake_nix, envrc) in [
+        (
+            "unused_harbor_rs_input",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = _: {};
+}
+"#,
+            None,
+        ),
+        (
+            "unused_harbor_rs_param_only",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, ... }: {};
+}
+"#,
+            None,
+        ),
+        (
+            "package_only_mk_toolchain",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { nixpkgs, harbor-rs, ... }: let
+    pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    tc = harbor-rs.lib.mkToolchain { inherit pkgs; };
+  in {
+    packages.x86_64-linux.default = tc.craneLib.buildPackage { src = ./.; };
+  };
+}
+"#,
+            None,
+        ),
+        (
+            "plain_mk_shell_with_toolchain_pkg",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { nixpkgs, harbor-rs, ... }: let
+    pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    tc = harbor-rs.lib.mkToolchain { inherit pkgs; };
+  in {
+    devShells.x86_64-linux.default = pkgs.mkShell {
+      packages = [ tc.rustToolchain ];
+    };
+  };
+}
+"#,
+            None,
+        ),
+        (
+            "harbor_only_in_non_default_shell",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { nixpkgs, harbor-rs, ... }: let
+    pkgs = nixpkgs.legacyPackages.x86_64-linux;
+  in {
+    devShells.x86_64-linux = {
+      default = pkgs.mkShell { };
+      ci = harbor-rs.lib.mkDevShell { inherit pkgs; };
+    };
+  };
+}
+"#,
+            Some("use flake .\n"),
+        ),
+        (
+            "envrc_selects_plain_non_default_shell",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { nixpkgs, harbor-rs, ... }: let
+    pkgs = nixpkgs.legacyPackages.x86_64-linux;
+  in {
+    devShells.x86_64-linux = {
+      default = harbor-rs.lib.mkDevShell { inherit pkgs; };
+      minimal = pkgs.mkShell { };
+    };
+  };
+}
+"#,
+            Some("use flake .#minimal\n"),
+        ),
+        (
+            "crane_dev_shell_with_cargo_config_disabled",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { nixpkgs, harbor-rs, ... }: let
+    pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    tc = harbor-rs.lib.mkToolchain { inherit pkgs; };
+  in {
+    devShells.x86_64-linux.default = tc.craneLib.devShell {
+      rsHarborCargoConfig = false;
+    };
+  };
+}
+"#,
+            None,
+        ),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        init_git_repo(dir.path());
+        fs::write(dir.path().join("flake.nix"), flake_nix).expect("write flake.nix");
+        if let Some(envrc_body) = envrc {
+            fs::write(dir.path().join(".envrc"), envrc_body).expect("write .envrc");
+        }
+        fs::create_dir_all(dir.path().join(".cargo")).expect("mkdir .cargo");
+        fs::write(dir.path().join(".cargo/config.toml"), sample_cargo).expect("write cargo");
+        commit_all(dir.path(), "initial");
+
+        let plan = plan_offload_migration(dir.path(), false).expect("plan");
+        assert!(
+            !plan.has_pending_edits(),
+            "{label} must not delete Cargo settings without verified Harbor devShell replacement, diff:\n{}",
+            plan.render_diff()
+        );
+        assert!(
+            plan.findings
+                .iter()
+                .any(|f| f.status == FindingStatus::ManualReviewRequired),
+            "{label} should flag unverified Cargo settings for manual review"
+        );
+    }
+
+    // Positive controls: active Harbor `craneLib.devShell` (from `mkToolchain`) and nested
+    // `devShells = { x86_64-linux = { default = harbor-rs.lib.mkDevShell { }; }; }` DO
+    // verify replacement and deduplicate both `[profile.dev]` and `linker = "gcc"`.
+    for (label, flake_nix) in [
+        (
+            "mk_toolchain_crane_dev_shell",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { nixpkgs, harbor-rs, ... }: let
+    pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    tc = harbor-rs.lib.mkToolchain { inherit pkgs; };
+  in {
+    devShells.x86_64-linux.default = tc.craneLib.devShell { };
+  };
+}
+"#,
+        ),
+        (
+            "nested_system_attrset_mk_dev_shell",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { nixpkgs, harbor-rs, ... }: {
+    devShells = {
+      x86_64-linux = {
+        default = harbor-rs.lib.mkDevShell { pkgs = nixpkgs.legacyPackages.x86_64-linux; };
+      };
+    };
+  };
+}
+"#,
+        ),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        init_git_repo(dir.path());
+        fs::write(dir.path().join("flake.nix"), flake_nix).expect("write flake.nix");
+        fs::create_dir_all(dir.path().join(".cargo")).expect("mkdir .cargo");
+        fs::write(dir.path().join(".cargo/config.toml"), sample_cargo).expect("write cargo");
+        commit_all(dir.path(), "initial");
+
+        let plan = plan_offload_migration(dir.path(), false).expect("plan");
+        assert_eq!(
+            plan.edits.len(),
+            1,
+            "{label} should verify active Harbor replacement and emit Cargo config dedup"
+        );
+        assert!(!plan.edits[0].after_content.contains("line-tables-only"));
+        assert!(!plan.edits[0].after_content.contains("linker = \"gcc\""));
+    }
+}

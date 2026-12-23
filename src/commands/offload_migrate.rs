@@ -6,7 +6,7 @@
 //! Git trees on `--apply`, refuses ambiguous shell control flow, and gates
 //! host-policy retirements behind `--allow-host-policy-retirement`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use rnix::ast::{Attr, AttrSet, Entry, Expr, HasEntry};
+use rnix::ast::{Attr, AttrSet, BinOpKind, Entry, Expr, HasEntry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -359,12 +359,9 @@ pub fn plan_offload_migration(
         }
         RepoTargetFile::Missing => None,
     };
-    let mut cargo_policy =
-        detect_cargo_replacement_policy(flake_content.as_deref(), allow_host_policy_retirement);
-
     // (a) & (b): .envrc hygiene
     let envrc_rel = PathBuf::from(".envrc");
-    match inspect_repo_contained_file(&repo_root, &envrc_rel)? {
+    let envrc_content = match inspect_repo_contained_file(&repo_root, &envrc_rel)? {
         RepoTargetFile::Regular(path) => {
             let content =
                 fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -375,6 +372,7 @@ pub fn plan_offload_migration(
                 &mut edits,
                 &mut findings,
             )?;
+            Some(content)
         }
         RepoTargetFile::SymlinkRefused => {
             findings.push(MigrationFinding {
@@ -385,10 +383,16 @@ pub fn plan_offload_migration(
                 message: "refusing automatic edit: .envrc is a symlink or escapes repository root"
                     .to_owned(),
             });
+            None
         }
-        RepoTargetFile::Missing => {}
-    }
+        RepoTargetFile::Missing => None,
+    };
 
+    let mut cargo_policy = detect_cargo_replacement_policy(
+        flake_content.as_deref(),
+        envrc_content.as_deref(),
+        allow_host_policy_retirement,
+    );
     // Cargo prefers the extensionless file. Never rewrite a shadowed config.
     for candidate in [".cargo/config", ".cargo/config.toml"] {
         let rel = PathBuf::from(candidate);
@@ -828,6 +832,139 @@ fn strip_bash_comments_preserving_lines(content: &str, root: tree_sitter::Node<'
     String::from_utf8(masked).unwrap_or_else(|_| content.to_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvrcTopLevelStmt {
+    WatchFile,
+    UseFlake,
+    PathAdd,
+    Assignment,
+    OtherCommand,
+}
+
+/// Classify each 0-indexed `.envrc` line by its exact top-level single-line
+/// executable shell statement. Lines inside heredocs, multiline quoted
+/// literals, compound control flow, or multi-statement lines (`a; b`) map to
+/// `None` so line-based matchers can never rewrite literal data or split a
+/// multi-statement construct.
+fn classify_envrc_top_level_rows(
+    content: &str,
+    root: tree_sitter::Node<'_>,
+    num_lines: usize,
+) -> Vec<Option<EnvrcTopLevelStmt>> {
+    let mut row_counts = vec![0usize; num_lines];
+    let mut row_kinds = vec![None; num_lines];
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        if child.kind() == "comment" {
+            continue;
+        }
+        let range = child.byte_range();
+        if range.start >= content.len() {
+            continue;
+        }
+        let span = &content[range.start..range.end.min(content.len())];
+        let trimmed_span = span.trim_end_matches(['\r', '\n']);
+        let start_row = child.start_position().row;
+        let end_row = start_row + trimmed_span.bytes().filter(|&b| b == b'\n').count();
+        if num_lines > 0 && start_row < num_lines {
+            for count in &mut row_counts[start_row..=end_row.min(num_lines - 1)] {
+                *count += 1;
+            }
+        }
+        if start_row != end_row || start_row >= num_lines {
+            continue;
+        }
+        row_kinds[start_row] = match child.kind() {
+            "command" => classify_bash_command(content, child),
+            "declaration_command" | "variable_assignment" => Some(EnvrcTopLevelStmt::Assignment),
+            _ => None,
+        };
+    }
+    for (row, count) in row_counts.into_iter().enumerate() {
+        if count != 1 {
+            row_kinds[row] = None;
+        }
+    }
+    row_kinds
+}
+
+fn classify_bash_command(content: &str, node: tree_sitter::Node<'_>) -> Option<EnvrcTopLevelStmt> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = name_node.utf8_text(content.as_bytes()).ok()?;
+    match name {
+        "watch_file" => Some(EnvrcTopLevelStmt::WatchFile),
+        "PATH_add" => Some(EnvrcTopLevelStmt::PathAdd),
+        "use" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.start_byte() >= name_node.end_byte() && child.kind() != "comment" {
+                    let arg = child.utf8_text(content.as_bytes()).ok()?;
+                    if arg == "flake" {
+                        return Some(EnvrcTopLevelStmt::UseFlake);
+                    }
+                    break;
+                }
+            }
+            Some(EnvrcTopLevelStmt::OtherCommand)
+        }
+        _ => Some(EnvrcTopLevelStmt::OtherCommand),
+    }
+}
+
+/// Determine which local flake devShell `.envrc` selects (defaults to `"default"`).
+fn selected_shell_from_envrc(envrc_content: Option<&str>) -> String {
+    let Some(content) = envrc_content else {
+        return "default".to_owned();
+    };
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return "default".to_owned();
+    }
+    let Some(tree) = parser.parse(content, None) else {
+        return "default".to_owned();
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return "default".to_owned();
+    }
+    let code_only = strip_bash_comments_preserving_lines(content, root);
+    let code_lines: Vec<&str> = code_only.lines().collect();
+    let row_kinds = classify_envrc_top_level_rows(content, root, code_lines.len());
+    for (idx, line) in code_lines.iter().enumerate() {
+        if row_kinds.get(idx).copied().flatten() != Some(EnvrcTopLevelStmt::UseFlake) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if is_opencode_lsp_use_flake(trimmed) {
+            continue;
+        }
+        let after_use_flake = if let Some(rest) = trimmed.strip_prefix("use flake") {
+            rest
+        } else if let Some(pos) = trimmed.find(" use flake") {
+            &trimmed[pos + " use flake".len()..]
+        } else {
+            continue;
+        };
+        let Some(target) = after_use_flake.split_whitespace().next() else {
+            return "default".to_owned();
+        };
+        let clean = target.trim_matches(['"', '\'']);
+        let (base, frag) = clean
+            .split_once('#')
+            .map_or((clean, None), |(b, f)| (b, Some(f)));
+        if matches!(base, "." | "./" | "path:." | "path:./") {
+            return frag
+                .filter(|f| !f.is_empty())
+                .unwrap_or("default")
+                .to_owned();
+        }
+    }
+    "default".to_owned()
+}
+
 fn plan_envrc_migration(
     relative_path: &Path,
     content: &str,
@@ -905,27 +1042,37 @@ fn plan_envrc_migration(
 
     let raw_lines: Vec<&str> = content.lines().collect();
     let code_lines: Vec<&str> = code_only.lines().collect();
+    let row_kinds = classify_envrc_top_level_rows(content, root, raw_lines.len());
 
     // Only remove `watch_file ../nix-opencode-lsp/...` when a redundant
     // `use flake ...#opencode-lsp` line is also being retired and no kept
     // `use flake` directive still overrides `nix-opencode-lsp`.
-    let has_redundant_lsp_use_flake = code_lines
-        .iter()
-        .any(|line| is_opencode_lsp_use_flake(line.trim()));
-    let has_kept_lsp_input_override = code_lines.iter().any(|line| {
+    let has_redundant_lsp_use_flake = code_lines.iter().enumerate().any(|(idx, line)| {
+        row_kinds.get(idx).copied().flatten() == Some(EnvrcTopLevelStmt::UseFlake)
+            && is_opencode_lsp_use_flake(line.trim())
+    });
+    let has_kept_lsp_input_override = code_lines.iter().enumerate().any(|(idx, line)| {
         let trimmed = line.trim();
-        !is_opencode_lsp_use_flake(trimmed)
+        row_kinds.get(idx).copied().flatten() == Some(EnvrcTopLevelStmt::UseFlake)
+            && !is_opencode_lsp_use_flake(trimmed)
             && trimmed.contains("nix-opencode-lsp")
-            && (trimmed.contains("use flake") || trimmed.contains("--override-input"))
     });
     let retire_lsp_watch = has_redundant_lsp_use_flake && !has_kept_lsp_input_override;
 
-    let has_hardcoded_rust_store = raw_lines.iter().zip(code_lines.iter()).any(|(raw, code)| {
-        !matches!(
-            classify_rust_default_store_line(raw, code.trim()),
-            RustStoreLineAction::None
-        )
-    });
+    let has_hardcoded_rust_store =
+        raw_lines
+            .iter()
+            .zip(code_lines.iter())
+            .enumerate()
+            .any(|(idx, (raw, code))| {
+                matches!(
+                    row_kinds.get(idx).copied().flatten(),
+                    Some(EnvrcTopLevelStmt::PathAdd | EnvrcTopLevelStmt::Assignment)
+                ) && !matches!(
+                    classify_rust_default_store_line(raw, code.trim()),
+                    RustStoreLineAction::None
+                )
+            });
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut hunks: Vec<DigestBoundHunk> = Vec::new();
@@ -934,9 +1081,13 @@ fn plan_envrc_migration(
     for (idx, (&line, &code_line)) in raw_lines.iter().zip(code_lines.iter()).enumerate() {
         let line_no = idx + 1;
         let code_trimmed = code_line.trim();
+        let stmt_kind = row_kinds.get(idx).copied().flatten();
 
         // Rule (a): redundant opencode-lsp watch_file / use flake
-        if retire_lsp_watch && is_opencode_lsp_watch_file(code_trimmed) {
+        if retire_lsp_watch
+            && stmt_kind == Some(EnvrcTopLevelStmt::WatchFile)
+            && is_opencode_lsp_watch_file(code_trimmed)
+        {
             changed = true;
             hunks.push(DigestBoundHunk {
                 rule_id: "envrc.remove-opencode-lsp".to_owned(),
@@ -949,6 +1100,7 @@ fn plan_envrc_migration(
             continue;
         }
         if retire_lsp_watch
+            && stmt_kind == Some(EnvrcTopLevelStmt::WatchFile)
             && let Some(rewritten) = strip_opencode_lsp_from_mixed_watch_file(code_line)
         {
             changed = true;
@@ -963,7 +1115,8 @@ fn plan_envrc_migration(
             out_lines.push(rewritten);
             continue;
         }
-        if is_opencode_lsp_use_flake(code_trimmed) {
+        if stmt_kind == Some(EnvrcTopLevelStmt::UseFlake) && is_opencode_lsp_use_flake(code_trimmed)
+        {
             changed = true;
             hunks.push(DigestBoundHunk {
                 rule_id: "envrc.remove-opencode-lsp".to_owned(),
@@ -977,7 +1130,9 @@ fn plan_envrc_migration(
         }
 
         // Rule (b): host-starvation hacks (gated behind --allow-host-policy-retirement)
-        if is_standalone_min_free_zero(code_trimmed) {
+        if stmt_kind == Some(EnvrcTopLevelStmt::Assignment)
+            && is_standalone_min_free_zero(code_trimmed)
+        {
             if allow_host_policy_retirement {
                 changed = true;
                 hunks.push(DigestBoundHunk {
@@ -1003,7 +1158,8 @@ fn plan_envrc_migration(
             out_lines.push(line.to_owned());
             continue;
         }
-        if let Some(rewritten) = strip_inline_min_free_zero_prefix(line)
+        if stmt_kind == Some(EnvrcTopLevelStmt::UseFlake)
+            && let Some(rewritten) = strip_inline_min_free_zero_prefix(line)
             && strip_inline_min_free_zero_prefix(code_line).is_some()
         {
             if allow_host_policy_retirement {
@@ -1031,36 +1187,40 @@ fn plan_envrc_migration(
             out_lines.push(line.to_owned());
             continue;
         }
-        match classify_rust_default_store_line(line, code_trimmed) {
-            RustStoreLineAction::DeleteLine => {
-                if allow_host_policy_retirement {
-                    changed = true;
-                    hunks.push(DigestBoundHunk {
-                        rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
-                        description:
-                            "retire hardcoded /nix/store/...-rust-default-... starvation bypass"
-                                .to_owned(),
-                        start_line: line_no,
-                        end_line: line_no,
-                        before_sha256: sha256_hex(line.as_bytes()),
-                        after_sha256: sha256_hex(b""),
-                    });
-                    continue;
-                }
-                findings.push(MigrationFinding {
+        if matches!(
+            stmt_kind,
+            Some(EnvrcTopLevelStmt::PathAdd | EnvrcTopLevelStmt::Assignment)
+        ) {
+            match classify_rust_default_store_line(line, code_trimmed) {
+                RustStoreLineAction::DeleteLine => {
+                    if allow_host_policy_retirement {
+                        changed = true;
+                        hunks.push(DigestBoundHunk {
+                            rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
+                            description:
+                                "retire hardcoded /nix/store/...-rust-default-... starvation bypass"
+                                    .to_owned(),
+                            start_line: line_no,
+                            end_line: line_no,
+                            before_sha256: sha256_hex(line.as_bytes()),
+                            after_sha256: sha256_hex(b""),
+                        });
+                        continue;
+                    }
+                    findings.push(MigrationFinding {
                     relative_path: relative_path.to_path_buf(),
                     rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
                     status: FindingStatus::HostPolicyRetirementRequired,
                     line: Some(line_no),
                     message: "hardcoded /nix/store/...-rust-default-... hack requires --allow-host-policy-retirement to retire".to_owned(),
                 });
-                out_lines.push(line.to_owned());
-                continue;
-            }
-            RustStoreLineAction::RewriteLine(rewritten) => {
-                if allow_host_policy_retirement {
-                    changed = true;
-                    hunks.push(DigestBoundHunk {
+                    out_lines.push(line.to_owned());
+                    continue;
+                }
+                RustStoreLineAction::RewriteLine(rewritten) => {
+                    if allow_host_policy_retirement {
+                        changed = true;
+                        hunks.push(DigestBoundHunk {
                         rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
                         description: "strip hardcoded /nix/store/...-rust-default-... segment from PATH while preserving project PATH entries".to_owned(),
                         start_line: line_no,
@@ -1068,35 +1228,38 @@ fn plan_envrc_migration(
                         before_sha256: sha256_hex(line.as_bytes()),
                         after_sha256: sha256_hex(rewritten.as_bytes()),
                     });
-                    out_lines.push(rewritten);
-                    continue;
-                }
-                findings.push(MigrationFinding {
+                        out_lines.push(rewritten);
+                        continue;
+                    }
+                    findings.push(MigrationFinding {
                     relative_path: relative_path.to_path_buf(),
                     rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
                     status: FindingStatus::HostPolicyRetirementRequired,
                     line: Some(line_no),
                     message: "hardcoded /nix/store/...-rust-default-... PATH segment requires --allow-host-policy-retirement to retire".to_owned(),
                 });
-                out_lines.push(line.to_owned());
-                continue;
+                    out_lines.push(line.to_owned());
+                    continue;
+                }
+                RustStoreLineAction::ManualReview(reason) => {
+                    findings.push(MigrationFinding {
+                        relative_path: relative_path.to_path_buf(),
+                        rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
+                        status: FindingStatus::ManualReviewRequired,
+                        line: Some(line_no),
+                        message: reason.to_owned(),
+                    });
+                    out_lines.push(line.to_owned());
+                    continue;
+                }
+                RustStoreLineAction::None => {}
             }
-            RustStoreLineAction::ManualReview(reason) => {
-                findings.push(MigrationFinding {
-                    relative_path: relative_path.to_path_buf(),
-                    rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
-                    status: FindingStatus::ManualReviewRequired,
-                    line: Some(line_no),
-                    message: reason.to_owned(),
-                });
-                out_lines.push(line.to_owned());
-                continue;
-            }
-            RustStoreLineAction::None => {}
         }
-        if has_hardcoded_rust_store && is_rustc_wrapper_empty_line(code_trimmed) {
+        if has_hardcoded_rust_store
+            && stmt_kind == Some(EnvrcTopLevelStmt::Assignment)
+            && is_rustc_wrapper_empty_line(code_trimmed)
+        {
             if allow_host_policy_retirement {
-                changed = true;
                 hunks.push(DigestBoundHunk {
                     rule_id: "envrc.retire-hardcoded-rust-store".to_owned(),
                     description:
@@ -1249,9 +1412,15 @@ fn cast_nix_node<T: rnix::ast::AstNode>(node: rnix::SyntaxNode) -> Option<T> {
     T::cast(node)
 }
 
-fn flake_references_harbor_rust(syntax: &rnix::SyntaxNode) -> bool {
-    let mut saw_harbor = false;
-    let mut saw_rust_builder = false;
+fn nix_attr_name(attr: &Attr) -> String {
+    match attr {
+        Attr::Ident(id) => id.to_string(),
+        Attr::Str(s) => s.to_string().trim_matches('"').to_owned(),
+        Attr::Dynamic(d) => d.to_string(),
+    }
+}
+
+fn flake_has_harbor_source(syntax: &rnix::SyntaxNode) -> bool {
     for token in syntax.descendants_with_tokens() {
         let Some(tok) = token.into_token() else {
             continue;
@@ -1265,21 +1434,392 @@ fn flake_references_harbor_rust(syntax: &rnix::SyntaxNode) -> bool {
             || text.contains("harbor.git")
             || text == "harbor"
         {
-            saw_harbor = true;
-        }
-        if matches!(
-            text,
-            "mkToolchain" | "mkDevShell" | "mkRustDevShell" | "mkCargoConfig"
-        ) || text.contains("harbor-rs")
-            || text.contains("harbor/components/rust")
-        {
-            saw_rust_builder = true;
-        }
-        if saw_harbor && saw_rust_builder {
             return true;
         }
     }
     false
+}
+
+fn find_flake_outputs_expr(root: &rnix::Root) -> Option<Expr> {
+    let mut expr = root.expr()?;
+    while let Expr::Paren(p) = expr {
+        expr = p.expr()?;
+    }
+    let Expr::AttrSet(attrset) = expr else {
+        return None;
+    };
+    for entry in attrset.entries() {
+        if let Entry::AttrpathValue(binding) = entry
+            && let Some(attrpath) = binding.attrpath()
+        {
+            let names: Vec<String> = attrpath.attrs().map(|a| nix_attr_name(&a)).collect();
+            if names.len() == 1 && names[0] == "outputs" {
+                return binding.value();
+            }
+        }
+    }
+    None
+}
+
+fn syntax_has_ident_or_select_attr(syntax: &rnix::SyntaxNode, names: &[&str]) -> bool {
+    for node in syntax.descendants() {
+        if let Some(ident) = cast_nix_node::<rnix::ast::Ident>(node.clone())
+            && let Some(tok) = ident.ident_token()
+            && names.contains(&tok.text())
+        {
+            return true;
+        }
+        if let Some(select) = cast_nix_node::<rnix::ast::Select>(node)
+            && let Some(attrpath) = select.attrpath()
+            && attrpath.attrs().any(|attr| {
+                matches!(attr, Attr::Ident(id) if id.ident_token().is_some_and(|t| names.contains(&t.text())))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn syntax_has_select_attr(syntax: &rnix::SyntaxNode, names: &[&str]) -> bool {
+    for node in syntax.descendants() {
+        if let Some(select) = cast_nix_node::<rnix::ast::Select>(node)
+            && let Some(attrpath) = select.attrpath()
+            && attrpath.attrs().any(|attr| {
+                matches!(attr, Attr::Ident(id) if id.ident_token().is_some_and(|t| names.contains(&t.text())))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn nix_syntax(node: &impl rnix::ast::AstNode) -> &rnix::SyntaxNode {
+    node.syntax()
+}
+
+fn outputs_references_harbor_expr(outputs_expr: &Expr) -> bool {
+    // Unwrap outer `outputs = { ... }: body` lambdas so an unused input
+    // parameter like `outputs = { harbor-rs, ... }: {};` does not count.
+    let mut body = outputs_expr.clone();
+    while let Expr::Lambda(lambda) = body {
+        let Some(next) = lambda.body() else {
+            return false;
+        };
+        body = next;
+    }
+    syntax_has_ident_or_select_attr(nix_syntax(&body), &["harbor", "harbor-rs", "harbor_rs"])
+}
+
+fn collect_outputs_bindings(outputs_syntax: &rnix::SyntaxNode) -> BTreeMap<String, Vec<Expr>> {
+    let mut map: BTreeMap<String, Vec<Expr>> = BTreeMap::new();
+    for node in outputs_syntax.descendants() {
+        if let Some(binding) = cast_nix_node::<rnix::ast::AttrpathValue>(node)
+            && let Some(attrpath) = binding.attrpath()
+            && let Some(val) = binding.value()
+        {
+            let names: Vec<String> = attrpath.attrs().map(|a| nix_attr_name(&a)).collect();
+            if let Some(last) = names.last() {
+                map.entry(last.clone()).or_default().push(val);
+            }
+        }
+    }
+    map
+}
+
+fn is_nix_system_key(name: &str) -> bool {
+    matches!(
+        name,
+        "x86_64-linux"
+            | "aarch64-linux"
+            | "aarch64-darwin"
+            | "x86_64-darwin"
+            | "i686-linux"
+            | "armv7l-linux"
+            | "riscv64-linux"
+            | "x86_64-windows"
+            | "aarch64-windows"
+    )
+}
+
+fn collect_shell_exprs_from_dev_shells_attr(
+    expr: &Expr,
+    selected_shell: &str,
+    allow_system_nesting: bool,
+    bindings: &BTreeMap<String, Vec<Expr>>,
+    out: &mut Vec<Expr>,
+) {
+    match expr {
+        Expr::Paren(p) => {
+            if let Some(inner) = p.expr() {
+                collect_shell_exprs_from_dev_shells_attr(
+                    &inner,
+                    selected_shell,
+                    allow_system_nesting,
+                    bindings,
+                    out,
+                );
+            }
+        }
+        Expr::LetIn(let_in) => {
+            if let Some(body) = let_in.body() {
+                collect_shell_exprs_from_dev_shells_attr(
+                    &body,
+                    selected_shell,
+                    allow_system_nesting,
+                    bindings,
+                    out,
+                );
+            }
+        }
+        Expr::With(with_expr) => {
+            if let Some(body) = with_expr.body() {
+                collect_shell_exprs_from_dev_shells_attr(
+                    &body,
+                    selected_shell,
+                    allow_system_nesting,
+                    bindings,
+                    out,
+                );
+            }
+        }
+        Expr::Lambda(lambda) => {
+            if let Some(body) = lambda.body() {
+                collect_shell_exprs_from_dev_shells_attr(
+                    &body,
+                    selected_shell,
+                    allow_system_nesting,
+                    bindings,
+                    out,
+                );
+            }
+        }
+        Expr::AttrSet(set) => {
+            for entry in set.entries() {
+                match entry {
+                    Entry::AttrpathValue(binding) => {
+                        if let Some(attrpath) = binding.attrpath()
+                            && let Some(val) = binding.value()
+                        {
+                            let names: Vec<String> =
+                                attrpath.attrs().map(|a| nix_attr_name(&a)).collect();
+                            if (names.len() == 1 && names[0] == selected_shell)
+                                || (names.len() == 2 && names[1] == selected_shell)
+                            {
+                                out.push(val);
+                            } else if allow_system_nesting
+                                && names.len() == 1
+                                && is_nix_system_key(&names[0])
+                            {
+                                collect_shell_exprs_from_dev_shells_attr(
+                                    &val,
+                                    selected_shell,
+                                    false,
+                                    bindings,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                    Entry::Inherit(inherit) => {
+                        for attr in inherit.attrs() {
+                            if nix_attr_name(&attr) == selected_shell
+                                && let Some(vals) = bindings.get(selected_shell)
+                            {
+                                out.extend(vals.iter().cloned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Expr::BinOp(binop) if binop.operator() == Some(BinOpKind::Update) => {
+            let mut rhs_matches = Vec::new();
+            if let Some(rhs) = binop.rhs() {
+                collect_shell_exprs_from_dev_shells_attr(
+                    &rhs,
+                    selected_shell,
+                    allow_system_nesting,
+                    bindings,
+                    &mut rhs_matches,
+                );
+            }
+            if !rhs_matches.is_empty() {
+                out.extend(rhs_matches);
+            } else if let Some(lhs) = binop.lhs() {
+                collect_shell_exprs_from_dev_shells_attr(
+                    &lhs,
+                    selected_shell,
+                    allow_system_nesting,
+                    bindings,
+                    out,
+                );
+            }
+        }
+        Expr::Apply(apply) => {
+            let calls_mk_dev_shells = apply
+                .lambda()
+                .is_some_and(|l| syntax_has_ident_or_select_attr(nix_syntax(&l), &["mkDevShells"]));
+            if calls_mk_dev_shells {
+                if matches!(selected_shell, "default" | "windows" | "macos" | "cross") {
+                    out.push(expr.clone());
+                }
+            } else if let Some(arg) = apply.argument() {
+                collect_shell_exprs_from_dev_shells_attr(
+                    &arg,
+                    selected_shell,
+                    allow_system_nesting,
+                    bindings,
+                    out,
+                );
+            }
+        }
+        Expr::Ident(_) | Expr::Select(_) => {
+            out.push(expr.clone());
+        }
+        _ => {}
+    }
+}
+
+fn extract_selected_shell_exprs(
+    outputs_expr: &Expr,
+    selected_shell: &str,
+    bindings: &BTreeMap<String, Vec<Expr>>,
+) -> Vec<Expr> {
+    let mut shell_exprs = Vec::new();
+    for node in nix_syntax(outputs_expr).descendants() {
+        let Some(binding) = cast_nix_node::<rnix::ast::AttrpathValue>(node) else {
+            continue;
+        };
+        let Some(attrpath) = binding.attrpath() else {
+            continue;
+        };
+        let Some(val) = binding.value() else {
+            continue;
+        };
+        let names: Vec<String> = attrpath.attrs().map(|a| nix_attr_name(&a)).collect();
+        let is_direct_shell =
+            (names.len() == 3 && names[0] == "devShells" && names[2] == selected_shell)
+                || (names.len() == 2 && names[0] == "devShells" && names[1] == selected_shell)
+                || ((names.len() == 1 || names.len() == 2)
+                    && names[0] == "devShell"
+                    && selected_shell == "default");
+        if is_direct_shell {
+            shell_exprs.push(val);
+        } else if (names.len() == 1 || names.len() == 2) && names[0] == "devShells" {
+            collect_shell_exprs_from_dev_shells_attr(
+                &val,
+                selected_shell,
+                names.len() == 1,
+                bindings,
+                &mut shell_exprs,
+            );
+        }
+    }
+    shell_exprs
+}
+
+fn expr_proves_harbor_cargo_config(
+    expr: &Expr,
+    bindings: &BTreeMap<String, Vec<Expr>>,
+    has_harbor_mk_toolchain: bool,
+    visited: &mut BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let syntax = nix_syntax(expr);
+    if flake_has_attr_value(syntax, "cargoConfig", "null")
+        || flake_has_attr_value(syntax, "cargoConfig", "false")
+        || flake_has_attr_value(syntax, "rsHarborCargoConfig", "false")
+    {
+        return false;
+    }
+    if syntax_has_ident_or_select_attr(
+        syntax,
+        &[
+            "mkDevShell",
+            "mkDevShells",
+            "mkRustDevShell",
+            "mkToolchainShell",
+            "mkCargoConfig",
+        ],
+    ) {
+        return true;
+    }
+    if has_harbor_mk_toolchain && syntax_has_select_attr(syntax, &["devShell"]) {
+        return true;
+    }
+    let mut unwrapped = expr.clone();
+    let unwrapped = loop {
+        unwrapped = match unwrapped {
+            Expr::Paren(p) => match p.expr() {
+                Some(inner) => inner,
+                None => return false,
+            },
+            Expr::LetIn(l) => match l.body() {
+                Some(body) => body,
+                None => return false,
+            },
+            Expr::With(w) => match w.body() {
+                Some(body) => body,
+                None => return false,
+            },
+            other => break other,
+        };
+    };
+    let target_name = match unwrapped {
+        Expr::Ident(id) => id.ident_token().map(|t| t.text().to_owned()),
+        Expr::Select(sel) => sel
+            .attrpath()
+            .and_then(|ap| ap.attrs().last())
+            .map(|a| nix_attr_name(&a)),
+        _ => None,
+    };
+    let Some(name) = target_name else {
+        return false;
+    };
+    if !visited.insert(name.clone()) {
+        return false;
+    }
+    let Some(targets) = bindings.get(&name) else {
+        return false;
+    };
+    !targets.is_empty()
+        && targets.iter().all(|target| {
+            expr_proves_harbor_cargo_config(
+                target,
+                bindings,
+                has_harbor_mk_toolchain,
+                visited,
+                depth + 1,
+            )
+        })
+}
+
+fn flake_supplies_harbor_cargo_config(root: &rnix::Root, selected_shell: &str) -> bool {
+    if !flake_has_harbor_source(nix_syntax(root)) {
+        return false;
+    }
+    let Some(outputs_expr) = find_flake_outputs_expr(root) else {
+        return false;
+    };
+    if !outputs_references_harbor_expr(&outputs_expr) {
+        return false;
+    }
+    let bindings = collect_outputs_bindings(nix_syntax(&outputs_expr));
+    let shell_exprs = extract_selected_shell_exprs(&outputs_expr, selected_shell, &bindings);
+    if shell_exprs.is_empty() {
+        return false;
+    }
+    let has_harbor_mk_toolchain =
+        syntax_has_ident_or_select_attr(nix_syntax(&outputs_expr), &["mkToolchain"]);
+    shell_exprs.iter().all(|expr| {
+        let mut visited = BTreeSet::new();
+        expr_proves_harbor_cargo_config(expr, &bindings, has_harbor_mk_toolchain, &mut visited, 0)
+    })
 }
 
 fn flake_attr_values(syntax: &rnix::SyntaxNode, attr_name: &str) -> Vec<Expr> {
@@ -1289,11 +1829,7 @@ fn flake_attr_values(syntax: &rnix::SyntaxNode, attr_name: &str) -> Vec<Expr> {
             && let Some(attrpath) = binding.attrpath()
             && let Some(val) = binding.value()
         {
-            let last_name = attrpath.attrs().last().map(|a| match a {
-                Attr::Ident(id) => id.to_string(),
-                Attr::Str(s) => s.to_string().trim_matches('"').to_owned(),
-                Attr::Dynamic(d) => d.to_string(),
-            });
+            let last_name = attrpath.attrs().last().map(|a| nix_attr_name(&a));
             if last_name.as_deref() == Some(attr_name) {
                 values.push(val);
             }
@@ -1310,6 +1846,7 @@ fn flake_has_attr_value(syntax: &rnix::SyntaxNode, attr_name: &str, expected_val
 
 fn detect_cargo_replacement_policy(
     flake_content: Option<&str>,
+    envrc_content: Option<&str>,
     allow_host_policy_retirement: bool,
 ) -> CargoReplacementPolicy {
     let mut policy = CargoReplacementPolicy {
@@ -1324,11 +1861,15 @@ fn detect_cargo_replacement_policy(
     if !parsed.errors().is_empty() {
         return policy;
     }
-    let syntax = parsed.syntax();
-    if !flake_references_harbor_rust(&syntax) {
+    let selected_shell = selected_shell_from_envrc(envrc_content);
+    if !flake_supplies_harbor_cargo_config(&parsed.tree(), &selected_shell) {
         return policy;
     }
-    if flake_has_attr_value(&syntax, "cargoConfig", "null") {
+    let syntax = parsed.syntax();
+    if flake_has_attr_value(&syntax, "cargoConfig", "null")
+        || flake_has_attr_value(&syntax, "cargoConfig", "false")
+        || flake_has_attr_value(&syntax, "rsHarborCargoConfig", "false")
+    {
         return policy;
     }
     let dev_profile_disabled = flake_has_attr_value(&syntax, "enableDevProfileOpts", "false");
