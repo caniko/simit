@@ -1166,6 +1166,77 @@ use flake .
             Some("use flake .#minimal\n"),
         ),
         (
+            "inactive_branch",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, pkgs, ... }: {
+    devShells.x86_64-linux.default = if false then harbor-rs.lib.mkDevShell {} else pkgs.mkShell {};
+  };
+}"#,
+            None,
+        ),
+        (
+            "unused_nested_constructor",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, pkgs, ... }: {
+    devShells.x86_64-linux.default = let unused = harbor-rs.lib.mkDevShell {}; in pkgs.mkShell {};
+  };
+}"#,
+            None,
+        ),
+        (
+            "unrelated_toolchain",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, other, ... }: let
+    unused = harbor-rs.lib.mkToolchain {};
+  in { devShells.x86_64-linux.default = other.craneLib.devShell {}; };
+}"#,
+            None,
+        ),
+        (
+            "unused_outputs_binding",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, ... }: let
+    unused.devShells.x86_64-linux.default = harbor-rs.lib.mkDevShell {};
+  in {};
+}"#,
+            None,
+        ),
+        (
+            "local_lsp_shell_overrides_harbor",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, pkgs, ... }: {
+    devShells.x86_64-linux.default = harbor-rs.lib.mkDevShell {};
+    devShells.x86_64-linux.opencode-lsp-dev = pkgs.mkShell {};
+  };
+}"#,
+            Some("use flake .#opencode-lsp-dev --override-input harbor-rs path:../harbor-rs\n"),
+        ),
+        (
+            "inherited_override",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, other, ... }: {
+    devShells.x86_64-linux = { default = harbor-rs.lib.mkDevShell {}; } // { inherit (other) default; };
+  };
+}"#,
+            None,
+        ),
+        (
+            "shadowed_shell_alias",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, other, ... }: let
+    shell = harbor-rs.lib.mkDevShell {};
+  in { devShells.x86_64-linux.default = let inherit (other) shell; in shell; };
+}"#,
+            None,
+        ),
+        (
             "crane_dev_shell_with_cargo_config_disabled",
             r#"{
   inputs.harbor-rs.url = "github:caniko/harbor-rs";
@@ -1222,6 +1293,15 @@ use flake .
   };
 }
 "#,
+        ),
+        (
+            "active_let_alias",
+            r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = inputs@{ ... }: let
+    shell = inputs.harbor-rs.lib.mkDevShell {};
+  in { devShells.x86_64-linux.default = shell; };
+}"#,
         ),
         (
             "nested_system_attrset_mk_dev_shell",
@@ -1370,4 +1450,71 @@ fn offload_migrate_preserves_quoted_watch_file_args_and_unrelated_export_assignm
         "rewritten export .envrc failed bash -n: {}",
         String::from_utf8_lossy(&export_bash.stderr)
     );
+}
+
+#[test]
+fn migration_only_retires_the_exact_harbor_lsp_target() {
+    let dir = TempDir::new().unwrap();
+    init_git_repo(dir.path());
+    let keep = concat!(
+        "watch_file ../nix-opencode-lsp/lib/default.nix\n",
+        "use flake .#opencode-lsp-dev --override-input harbor-rs path:../harbor-rs\n",
+        "use flake '.#opencode-lsp' --override-input nix-opencode-lsp path:../nix-opencode-lsp\n",
+        "use flake github:caniko/harbor-rs#opencode-lsp-dev\n",
+        "use flake github:other/harbor-rs#opencode-lsp\n",
+        "use flake \"$PROJECT#opencode-lsp\" --override-input harbor-rs path:../harbor-rs\n",
+    );
+    fs::write(dir.path().join(".envrc"), format!(
+        "{keep}use flake 'git+https://github.com/caniko/harbor.git?ref=trunk#rust-opencode-lsp'\n"
+    )).unwrap();
+    commit_all(dir.path(), "initial");
+    let plan = plan_offload_migration(dir.path(), false).unwrap();
+    apply_offload_migration(&plan).unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join(".envrc")).unwrap(), keep);
+    assert!(
+        !plan_offload_migration(dir.path(), false)
+            .unwrap()
+            .has_pending_edits()
+    );
+}
+
+#[test]
+fn combined_host_exports_are_retired_in_one_apply() {
+    let dir = TempDir::new().unwrap();
+    init_git_repo(dir.path());
+    let envrc = concat!(
+        "export RUSTC=/nix/store/hash-rust-default-1/bin/rustc NIX_CONFIG=\"min-free = 0\"\n",
+        "export NIX_CONFIG='min-free = 0' KEEP='app mode' RUSTDOC=/nix/store/hash-rust-default-1/bin/rustdoc\n",
+        "export PATH=\"/nix/store/hash-rust-default-1/bin:$PATH\" RUSTC_WRAPPER=''\n",
+        "export RUSTC=/nix/store/hash-rust-default-1/bin/rustc NIX_CONFIG='min-free = 0; cores = 4'\n",
+        "use flake .\n",
+    );
+    fs::write(dir.path().join(".envrc"), envrc).unwrap();
+    commit_all(dir.path(), "initial");
+    assert!(
+        !plan_offload_migration(dir.path(), false)
+            .unwrap()
+            .has_pending_edits()
+    );
+    for flags in [&["--apply"][..], &["--check", "--diff"][..]] {
+        let out = common::simit()
+            .args([
+                "offload",
+                "migrate",
+                "--allow-host-policy-retirement",
+                "--repo",
+            ])
+            .arg(dir.path())
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        if flags.contains(&"--check") {
+            assert!(out.stdout.is_empty(), "{out:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".envrc")).unwrap(),
+            "export KEEP='app mode'\nexport NIX_CONFIG='min-free = 0; cores = 4'\nuse flake .\n"
+        );
+    }
 }

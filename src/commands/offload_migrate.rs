@@ -6,7 +6,7 @@
 //! Git trees on `--apply`, refuses ambiguous shell control flow, and gates
 //! host-policy retirements behind `--allow-host-policy-retirement`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
@@ -752,14 +752,29 @@ fn classify_watch_file_node(
     WatchFileAction::RewriteLine(format!("{indent}watch_file {}", kept_raw.join(" ")))
 }
 
-fn is_opencode_lsp_use_flake(trimmed: &str) -> bool {
-    let has_use_flake = trimmed.starts_with("use flake ") || trimmed.contains(" use flake ");
-    if !has_use_flake {
+fn use_flake_target(content: &str, node: tree_sitter::Node<'_>) -> Option<String> {
+    let name = node.child_by_field_name("name")?;
+    let mut cursor = node.walk();
+    // `use flake TARGET ...`: an override input is never the selected flake.
+    let target = node
+        .named_children(&mut cursor)
+        .filter(|child| child.start_byte() >= name.end_byte() && child.kind() != "comment")
+        .nth(1)?;
+    bash_literal_arg_value(content, target)
+}
+
+fn is_opencode_lsp_use_flake(target: &str) -> bool {
+    let Some((source, "opencode-lsp" | "rust-opencode-lsp")) = target.split_once('#') else {
         return false;
-    }
-    let is_harbor = trimmed.contains("harbor-rs") || trimmed.contains("harbor.git");
-    let is_lsp_attr = trimmed.contains("#opencode-lsp") || trimmed.contains("#rust-opencode-lsp");
-    is_harbor && is_lsp_attr
+    };
+    let source = source.split_once('?').map_or(source, |(url, _)| url);
+    matches!(
+        source,
+        "github:caniko/harbor-rs"
+            | "github:caniko/harbor"
+            | "git+https://github.com/caniko/harbor-rs.git"
+            | "git+https://github.com/caniko/harbor.git"
+    )
 }
 
 fn is_standalone_min_free_zero(trimmed: &str) -> bool {
@@ -982,8 +997,14 @@ fn classify_rust_default_store_node(
                 }
             }
             if !modified {
-                RustStoreLineAction::None
-            } else if kept_items.is_empty() {
+                return RustStoreLineAction::None;
+            }
+            // Apply all paired policy retirements to this declaration now.
+            // Otherwise a rewrite can expose a new standalone match next run.
+            kept_items.retain(|item| {
+                !is_standalone_min_free_zero(item) && !is_rustc_wrapper_empty_line(item)
+            });
+            if kept_items.is_empty() {
                 RustStoreLineAction::DeleteLine
             } else {
                 RustStoreLineAction::RewriteLine(format!("{indent}export {}", kept_items.join(" ")))
@@ -1041,6 +1062,7 @@ fn strip_bash_comments_preserving_lines(content: &str, root: tree_sitter::Node<'
 enum EnvrcTopLevelStmt {
     WatchFile,
     UseFlake,
+    HarborLsp,
     PathAdd,
     Assignment,
     OtherCommand,
@@ -1107,6 +1129,11 @@ fn classify_bash_command(content: &str, node: tree_sitter::Node<'_>) -> Option<E
                 if child.start_byte() >= name_node.end_byte() && child.kind() != "comment" {
                     let arg = child.utf8_text(content.as_bytes()).ok()?;
                     if arg == "flake" {
+                        if use_flake_target(content, node)
+                            .is_some_and(|target| is_opencode_lsp_use_flake(&target))
+                        {
+                            return Some(EnvrcTopLevelStmt::HarborLsp);
+                        }
                         return Some(EnvrcTopLevelStmt::UseFlake);
                     }
                     break;
@@ -1119,59 +1146,37 @@ fn classify_bash_command(content: &str, node: tree_sitter::Node<'_>) -> Option<E
 }
 
 /// Determine which local flake devShell `.envrc` selects (defaults to `"default"`).
-fn selected_shell_from_envrc(envrc_content: Option<&str>) -> String {
+fn selected_shell_from_envrc(envrc_content: Option<&str>) -> Option<String> {
     let Some(content) = envrc_content else {
-        return "default".to_owned();
+        return Some("default".to_owned());
     };
     let mut parser = tree_sitter::Parser::new();
-    if parser
+    parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .is_err()
-    {
-        return "default".to_owned();
-    }
-    let Some(tree) = parser.parse(content, None) else {
-        return "default".to_owned();
-    };
+        .ok()?;
+    let tree = parser.parse(content, None)?;
     let root = tree.root_node();
     if root.has_error() {
-        return "default".to_owned();
+        return None;
     }
     let code_only = strip_bash_comments_preserving_lines(content, root);
-    let code_lines: Vec<&str> = code_only.lines().collect();
-    let row_nodes = classify_envrc_top_level_rows(content, root, code_lines.len());
-    for (idx, line) in code_lines.iter().enumerate() {
-        if row_nodes.get(idx).and_then(|entry| entry.map(|(k, _)| k))
-            != Some(EnvrcTopLevelStmt::UseFlake)
-        {
-            continue;
-        }
-        let trimmed = line.trim();
-        if is_opencode_lsp_use_flake(trimmed) {
-            continue;
-        }
-        let after_use_flake = if let Some(rest) = trimmed.strip_prefix("use flake") {
-            rest
-        } else if let Some(pos) = trimmed.find(" use flake") {
-            &trimmed[pos + " use flake".len()..]
-        } else {
+    let rows = classify_envrc_top_level_rows(content, root, code_only.lines().count());
+    let mut selected = None;
+    for (line, entry) in code_only.lines().zip(rows) {
+        let Some((EnvrcTopLevelStmt::UseFlake, node)) = entry else {
+            if entry.is_none() && line.contains("use flake") {
+                return None;
+            }
             continue;
         };
-        let Some(target) = after_use_flake.split_whitespace().next() else {
-            return "default".to_owned();
-        };
-        let clean = target.trim_matches(['"', '\'']);
-        let (base, frag) = clean
-            .split_once('#')
-            .map_or((clean, None), |(b, f)| (b, Some(f)));
-        if matches!(base, "." | "./" | "path:." | "path:./") {
-            return frag
-                .filter(|f| !f.is_empty())
-                .unwrap_or("default")
-                .to_owned();
+        let target = use_flake_target(content, node)?;
+        let (base, fragment) = target.split_once('#').unwrap_or((&target, "default"));
+        if selected.is_some() || !matches!(base, "." | "./" | "path:." | "path:./") {
+            return None;
         }
+        selected = Some(fragment.to_owned());
     }
-    "default".to_owned()
+    Some(selected.unwrap_or_else(|| "default".to_owned()))
 }
 
 fn plan_envrc_migration(
@@ -1256,16 +1261,14 @@ fn plan_envrc_migration(
     // Only remove `watch_file ../nix-opencode-lsp/...` when a redundant
     // `use flake ...#opencode-lsp` line is also being retired and no kept
     // `use flake` directive still overrides `nix-opencode-lsp`.
-    let has_redundant_lsp_use_flake = code_lines.iter().enumerate().any(|(idx, line)| {
-        row_nodes.get(idx).and_then(|entry| entry.map(|(k, _)| k))
-            == Some(EnvrcTopLevelStmt::UseFlake)
-            && is_opencode_lsp_use_flake(line.trim())
-    });
+    let has_redundant_lsp_use_flake = row_nodes
+        .iter()
+        .flatten()
+        .any(|(kind, _)| *kind == EnvrcTopLevelStmt::HarborLsp);
     let has_kept_lsp_input_override = code_lines.iter().enumerate().any(|(idx, line)| {
         let trimmed = line.trim();
         row_nodes.get(idx).and_then(|entry| entry.map(|(k, _)| k))
             == Some(EnvrcTopLevelStmt::UseFlake)
-            && !is_opencode_lsp_use_flake(trimmed)
             && trimmed.contains("nix-opencode-lsp")
     });
     let retire_lsp_watch = has_redundant_lsp_use_flake && !has_kept_lsp_input_override;
@@ -1334,8 +1337,7 @@ fn plan_envrc_migration(
                 WatchFileAction::None => {}
             }
         }
-        if stmt_kind == Some(EnvrcTopLevelStmt::UseFlake) && is_opencode_lsp_use_flake(code_trimmed)
-        {
+        if stmt_kind == Some(EnvrcTopLevelStmt::HarborLsp) {
             changed = true;
             hunks.push(DigestBoundHunk {
                 rule_id: "envrc.remove-opencode-lsp".to_owned(),
@@ -1637,26 +1639,6 @@ fn nix_attr_name(attr: &Attr) -> String {
     }
 }
 
-fn flake_has_harbor_source(syntax: &rnix::SyntaxNode) -> bool {
-    for token in syntax.descendants_with_tokens() {
-        let Some(tok) = token.into_token() else {
-            continue;
-        };
-        if tok.kind() == rnix::SyntaxKind::TOKEN_COMMENT {
-            continue;
-        }
-        let text = tok.text();
-        if text.contains("harbor-rs")
-            || text.contains("harbor/components/rust")
-            || text.contains("harbor.git")
-            || text == "harbor"
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn find_flake_outputs_expr(root: &rnix::Root) -> Option<Expr> {
     let mut expr = root.expr()?;
     while let Expr::Paren(p) = expr {
@@ -1678,71 +1660,150 @@ fn find_flake_outputs_expr(root: &rnix::Root) -> Option<Expr> {
     None
 }
 
-fn syntax_has_ident_or_select_attr(syntax: &rnix::SyntaxNode, names: &[&str]) -> bool {
-    for node in syntax.descendants() {
-        if let Some(ident) = cast_nix_node::<rnix::ast::Ident>(node.clone())
-            && let Some(tok) = ident.ident_token()
-            && names.contains(&tok.text())
-        {
-            return true;
-        }
-        if let Some(select) = cast_nix_node::<rnix::ast::Select>(node)
-            && let Some(attrpath) = select.attrpath()
-            && attrpath.attrs().any(|attr| {
-                matches!(attr, Attr::Ident(id) if id.ident_token().is_some_and(|t| names.contains(&t.text())))
-            })
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn syntax_has_select_attr(syntax: &rnix::SyntaxNode, names: &[&str]) -> bool {
-    for node in syntax.descendants() {
-        if let Some(select) = cast_nix_node::<rnix::ast::Select>(node)
-            && let Some(attrpath) = select.attrpath()
-            && attrpath.attrs().any(|attr| {
-                matches!(attr, Attr::Ident(id) if id.ident_token().is_some_and(|t| names.contains(&t.text())))
-            })
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn nix_syntax(node: &impl rnix::ast::AstNode) -> &rnix::SyntaxNode {
     node.syntax()
 }
 
-fn outputs_references_harbor_expr(outputs_expr: &Expr) -> bool {
-    // Unwrap outer `outputs = { ... }: body` lambdas so an unused input
-    // parameter like `outputs = { harbor-rs, ... }: {};` does not count.
-    let mut body = outputs_expr.clone();
-    while let Expr::Lambda(lambda) = body {
-        let Some(next) = lambda.body() else {
-            return false;
-        };
-        body = next;
-    }
-    syntax_has_ident_or_select_attr(nix_syntax(&body), &["harbor", "harbor-rs", "harbor_rs"])
+enum ShellBinding {
+    Input,
+    Local(Expr),
 }
 
-fn collect_outputs_bindings(outputs_syntax: &rnix::SyntaxNode) -> BTreeMap<String, Vec<Expr>> {
-    let mut map: BTreeMap<String, Vec<Expr>> = BTreeMap::new();
-    for node in outputs_syntax.descendants() {
-        if let Some(binding) = cast_nix_node::<rnix::ast::AttrpathValue>(node)
-            && let Some(attrpath) = binding.attrpath()
-            && let Some(val) = binding.value()
-        {
-            let names: Vec<String> = attrpath.attrs().map(|a| nix_attr_name(&a)).collect();
-            if let Some(last) = names.last() {
-                map.entry(last.clone()).or_default().push(val);
+// Resolve only lexical `let` bindings. Searching all descendants by their
+// final attribute name can mistake an unused package or shell for this one.
+fn shell_binding(node: &rnix::SyntaxNode, name: &str) -> Option<ShellBinding> {
+    for ancestor in node.ancestors().skip(1) {
+        if let Some(lambda) = cast_nix_node::<rnix::ast::Lambda>(ancestor.clone()) {
+            let matches_name =
+                |id: rnix::ast::Ident| id.ident_token().is_some_and(|token| token.text() == name);
+            let input = match lambda.param()? {
+                rnix::ast::Param::IdentParam(id) => matches_name(id.ident()?),
+                rnix::ast::Param::Pattern(pattern) => {
+                    pattern
+                        .pat_bind()
+                        .and_then(|bind| bind.ident())
+                        .is_some_and(matches_name)
+                        || pattern.pat_entries().any(|entry| {
+                            entry.default().is_none() && entry.ident().is_some_and(matches_name)
+                        })
+                }
+            };
+            return input.then_some(ShellBinding::Input);
+        }
+        if cast_nix_node::<AttrSet>(ancestor.clone()).is_some_and(|set| set.rec_token().is_some()) {
+            return None;
+        }
+        let Some(scope) = cast_nix_node::<rnix::ast::LetIn>(ancestor) else {
+            continue;
+        };
+        for entry in scope.entries() {
+            match entry {
+                Entry::AttrpathValue(binding) => {
+                    let path = binding.attrpath()?;
+                    let mut attrs = path.attrs();
+                    if nix_attr_name(&attrs.next()?) == name {
+                        return attrs
+                            .next()
+                            .is_none()
+                            .then_some(ShellBinding::Local(binding.value()?));
+                    }
+                }
+                Entry::Inherit(inherit)
+                    if inherit.attrs().any(|attr| nix_attr_name(&attr) == name) =>
+                {
+                    return None;
+                }
+                Entry::Inherit(_) => {}
             }
         }
     }
-    map
+    None
+}
+
+/// Only follow expressions whose return value is statically known. In
+/// particular, do not descend into conditionals, unused bindings or arguments.
+fn returned_expr(mut expr: Expr) -> Option<Expr> {
+    // Bound alias cycles without evaluating the project's flake.
+    for _ in 0..16 {
+        expr = match expr {
+            Expr::Paren(p) => p.expr()?,
+            Expr::LetIn(scope) => scope.body()?,
+            Expr::Ident(id) => match shell_binding(nix_syntax(&id), id.ident_token()?.text())? {
+                ShellBinding::Local(value) => value,
+                ShellBinding::Input => return None,
+            },
+            other => return Some(other),
+        };
+    }
+    None
+}
+
+fn called_function(expr: Expr) -> Option<rnix::ast::Select> {
+    let Expr::Apply(call) = returned_expr(expr)? else {
+        return None;
+    };
+    let Expr::Select(function) = returned_expr(call.lambda()?)? else {
+        return None;
+    };
+    function.or_token().is_none().then_some(function)
+}
+
+fn harbor_call(function: &rnix::ast::Select, makers: &[&str]) -> bool {
+    let (Some(Expr::Ident(root)), Some(path)) = (function.expr(), function.attrpath()) else {
+        return false;
+    };
+    let name = root.to_string();
+    if !matches!(
+        shell_binding(nix_syntax(&root), &name),
+        Some(ShellBinding::Input)
+    ) {
+        return false;
+    }
+    let mut attrs = path.attrs().map(|attr| nix_attr_name(&attr));
+    let source = if name == "inputs" {
+        attrs.next()
+    } else {
+        Some(name)
+    };
+    if !matches!(
+        source.as_deref(),
+        Some("harbor" | "harbor-rs" | "harbor_rs")
+    ) || attrs.next().as_deref() != Some("lib")
+    {
+        return false;
+    }
+    let mut maker = attrs.next();
+    if maker.as_deref() == Some("rust") {
+        maker = attrs.next();
+    }
+    maker.is_some_and(|name| makers.contains(&name.as_str())) && attrs.next().is_none()
+}
+
+fn expr_proves_harbor_cargo_config(expr: Expr) -> bool {
+    let Some(function) = called_function(expr) else {
+        return false;
+    };
+    if harbor_call(
+        &function,
+        &[
+            "mkDevShell",
+            "mkDevShells",
+            "mkRustDevShell",
+            "mkToolchainShell",
+        ],
+    ) {
+        return true;
+    }
+    // `tc.craneLib.devShell` only counts when this particular toolchain
+    // came from Harbor, not when some other package used `mkToolchain`.
+    function.attrpath().is_some_and(|path| {
+        path.attrs()
+            .map(|attr| nix_attr_name(&attr))
+            .eq(["craneLib", "devShell"])
+    }) && function
+        .expr()
+        .and_then(called_function)
+        .is_some_and(|maker| harbor_call(&maker, &["mkToolchain"]))
 }
 
 fn is_nix_system_key(name: &str) -> bool {
@@ -1764,54 +1825,12 @@ fn collect_shell_exprs_from_dev_shells_attr(
     expr: &Expr,
     selected_shell: &str,
     allow_system_nesting: bool,
-    bindings: &BTreeMap<String, Vec<Expr>>,
     out: &mut Vec<Expr>,
 ) {
+    let Some(expr) = returned_expr(expr.clone()) else {
+        return;
+    };
     match expr {
-        Expr::Paren(p) => {
-            if let Some(inner) = p.expr() {
-                collect_shell_exprs_from_dev_shells_attr(
-                    &inner,
-                    selected_shell,
-                    allow_system_nesting,
-                    bindings,
-                    out,
-                );
-            }
-        }
-        Expr::LetIn(let_in) => {
-            if let Some(body) = let_in.body() {
-                collect_shell_exprs_from_dev_shells_attr(
-                    &body,
-                    selected_shell,
-                    allow_system_nesting,
-                    bindings,
-                    out,
-                );
-            }
-        }
-        Expr::With(with_expr) => {
-            if let Some(body) = with_expr.body() {
-                collect_shell_exprs_from_dev_shells_attr(
-                    &body,
-                    selected_shell,
-                    allow_system_nesting,
-                    bindings,
-                    out,
-                );
-            }
-        }
-        Expr::Lambda(lambda) => {
-            if let Some(body) = lambda.body() {
-                collect_shell_exprs_from_dev_shells_attr(
-                    &body,
-                    selected_shell,
-                    allow_system_nesting,
-                    bindings,
-                    out,
-                );
-            }
-        }
         Expr::AttrSet(set) => {
             for entry in set.entries() {
                 match entry {
@@ -1833,7 +1852,6 @@ fn collect_shell_exprs_from_dev_shells_attr(
                                     &val,
                                     selected_shell,
                                     false,
-                                    bindings,
                                     out,
                                 );
                             }
@@ -1841,10 +1859,12 @@ fn collect_shell_exprs_from_dev_shells_attr(
                     }
                     Entry::Inherit(inherit) => {
                         for attr in inherit.attrs() {
-                            if nix_attr_name(&attr) == selected_shell
-                                && let Some(vals) = bindings.get(selected_shell)
+                            if inherit.from().is_none()
+                                && nix_attr_name(&attr) == selected_shell
+                                && let Some(ShellBinding::Local(value)) =
+                                    shell_binding(nix_syntax(&inherit), selected_shell)
                             {
-                                out.extend(vals.iter().cloned());
+                                out.push(value);
                             }
                         }
                     }
@@ -1852,61 +1872,58 @@ fn collect_shell_exprs_from_dev_shells_attr(
             }
         }
         Expr::BinOp(binop) if binop.operator() == Some(BinOpKind::Update) => {
-            let mut rhs_matches = Vec::new();
-            if let Some(rhs) = binop.rhs() {
-                collect_shell_exprs_from_dev_shells_attr(
-                    &rhs,
-                    selected_shell,
-                    allow_system_nesting,
-                    bindings,
-                    &mut rhs_matches,
-                );
+            // Only a literal overlay can prove that the original shell
+            // survived. `inherit (other) default` and dynamic names can
+            // replace it without providing a statically visible expression.
+            let Some(Expr::AttrSet(rhs)) = binop.rhs().and_then(returned_expr) else {
+                return;
+            };
+            if allow_system_nesting {
+                return;
             }
-            if !rhs_matches.is_empty() {
-                out.extend(rhs_matches);
-            } else if let Some(lhs) = binop.lhs() {
-                collect_shell_exprs_from_dev_shells_attr(
-                    &lhs,
-                    selected_shell,
-                    allow_system_nesting,
-                    bindings,
-                    out,
-                );
-            }
-        }
-        Expr::Apply(apply) => {
-            let calls_mk_dev_shells = apply
-                .lambda()
-                .is_some_and(|l| syntax_has_ident_or_select_attr(nix_syntax(&l), &["mkDevShells"]));
-            if calls_mk_dev_shells {
-                if matches!(selected_shell, "default" | "windows" | "macos" | "cross") {
-                    out.push(expr.clone());
+            for entry in rhs.entries() {
+                let Entry::AttrpathValue(binding) = entry else {
+                    return;
+                };
+                let Some(path) = binding.attrpath() else {
+                    return;
+                };
+                let mut attrs = path.attrs();
+                let (Some(Attr::Ident(key)), None) = (attrs.next(), attrs.next()) else {
+                    return;
+                };
+                if key.to_string() == selected_shell {
+                    out.extend(binding.value());
+                    return;
                 }
-            } else if let Some(arg) = apply.argument() {
-                collect_shell_exprs_from_dev_shells_attr(
-                    &arg,
-                    selected_shell,
-                    allow_system_nesting,
-                    bindings,
-                    out,
-                );
+            }
+            if let Some(lhs @ (Expr::AttrSet(_) | Expr::Apply(_))) =
+                binop.lhs().and_then(returned_expr)
+            {
+                collect_shell_exprs_from_dev_shells_attr(&lhs, selected_shell, false, out);
             }
         }
-        Expr::Ident(_) | Expr::Select(_) => {
-            out.push(expr.clone());
+        Expr::Apply(_)
+            if matches!(selected_shell, "default" | "windows" | "macos" | "cross")
+                && called_function(expr.clone())
+                    .is_some_and(|func| harbor_call(&func, &["mkDevShells"])) =>
+        {
+            out.push(expr);
         }
         _ => {}
     }
 }
 
-fn extract_selected_shell_exprs(
-    outputs_expr: &Expr,
-    selected_shell: &str,
-    bindings: &BTreeMap<String, Vec<Expr>>,
-) -> Vec<Expr> {
+fn extract_selected_shell_exprs(outputs_expr: &Expr, selected_shell: &str) -> Vec<Expr> {
     let mut shell_exprs = Vec::new();
-    for node in nix_syntax(outputs_expr).descendants() {
-        let Some(binding) = cast_nix_node::<rnix::ast::AttrpathValue>(node) else {
+    let Expr::Lambda(outputs) = outputs_expr else {
+        return shell_exprs;
+    };
+    let Some(Expr::AttrSet(returned)) = outputs.body().and_then(returned_expr) else {
+        return shell_exprs;
+    };
+    for entry in returned.entries() {
+        let Entry::AttrpathValue(binding) = entry else {
             continue;
         };
         let Some(attrpath) = binding.attrpath() else {
@@ -1929,7 +1946,6 @@ fn extract_selected_shell_exprs(
                 &val,
                 selected_shell,
                 names.len() == 1,
-                bindings,
                 &mut shell_exprs,
             );
         }
@@ -1937,106 +1953,12 @@ fn extract_selected_shell_exprs(
     shell_exprs
 }
 
-fn expr_proves_harbor_cargo_config(
-    expr: &Expr,
-    bindings: &BTreeMap<String, Vec<Expr>>,
-    has_harbor_mk_toolchain: bool,
-    visited: &mut BTreeSet<String>,
-    depth: usize,
-) -> bool {
-    if depth > 4 {
-        return false;
-    }
-    let syntax = nix_syntax(expr);
-    if flake_has_attr_value(syntax, "cargoConfig", "null")
-        || flake_has_attr_value(syntax, "cargoConfig", "false")
-        || flake_has_attr_value(syntax, "rsHarborCargoConfig", "false")
-    {
-        return false;
-    }
-    if syntax_has_ident_or_select_attr(
-        syntax,
-        &[
-            "mkDevShell",
-            "mkDevShells",
-            "mkRustDevShell",
-            "mkToolchainShell",
-            "mkCargoConfig",
-        ],
-    ) {
-        return true;
-    }
-    if has_harbor_mk_toolchain && syntax_has_select_attr(syntax, &["devShell"]) {
-        return true;
-    }
-    let mut unwrapped = expr.clone();
-    let unwrapped = loop {
-        unwrapped = match unwrapped {
-            Expr::Paren(p) => match p.expr() {
-                Some(inner) => inner,
-                None => return false,
-            },
-            Expr::LetIn(l) => match l.body() {
-                Some(body) => body,
-                None => return false,
-            },
-            Expr::With(w) => match w.body() {
-                Some(body) => body,
-                None => return false,
-            },
-            other => break other,
-        };
-    };
-    let target_name = match unwrapped {
-        Expr::Ident(id) => id.ident_token().map(|t| t.text().to_owned()),
-        Expr::Select(sel) => sel
-            .attrpath()
-            .and_then(|ap| ap.attrs().last())
-            .map(|a| nix_attr_name(&a)),
-        _ => None,
-    };
-    let Some(name) = target_name else {
-        return false;
-    };
-    if !visited.insert(name.clone()) {
-        return false;
-    }
-    let Some(targets) = bindings.get(&name) else {
-        return false;
-    };
-    !targets.is_empty()
-        && targets.iter().all(|target| {
-            expr_proves_harbor_cargo_config(
-                target,
-                bindings,
-                has_harbor_mk_toolchain,
-                visited,
-                depth + 1,
-            )
-        })
-}
-
 fn flake_supplies_harbor_cargo_config(root: &rnix::Root, selected_shell: &str) -> bool {
-    if !flake_has_harbor_source(nix_syntax(root)) {
-        return false;
-    }
     let Some(outputs_expr) = find_flake_outputs_expr(root) else {
         return false;
     };
-    if !outputs_references_harbor_expr(&outputs_expr) {
-        return false;
-    }
-    let bindings = collect_outputs_bindings(nix_syntax(&outputs_expr));
-    let shell_exprs = extract_selected_shell_exprs(&outputs_expr, selected_shell, &bindings);
-    if shell_exprs.is_empty() {
-        return false;
-    }
-    let has_harbor_mk_toolchain =
-        syntax_has_ident_or_select_attr(nix_syntax(&outputs_expr), &["mkToolchain"]);
-    shell_exprs.iter().all(|expr| {
-        let mut visited = BTreeSet::new();
-        expr_proves_harbor_cargo_config(expr, &bindings, has_harbor_mk_toolchain, &mut visited, 0)
-    })
+    let shells = extract_selected_shell_exprs(&outputs_expr, selected_shell);
+    !shells.is_empty() && shells.into_iter().all(expr_proves_harbor_cargo_config)
 }
 
 fn flake_attr_values(syntax: &rnix::SyntaxNode, attr_name: &str) -> Vec<Expr> {
@@ -2078,7 +2000,9 @@ fn detect_cargo_replacement_policy(
     if !parsed.errors().is_empty() {
         return policy;
     }
-    let selected_shell = selected_shell_from_envrc(envrc_content);
+    let Some(selected_shell) = selected_shell_from_envrc(envrc_content) else {
+        return policy;
+    };
     if !flake_supplies_harbor_cargo_config(&parsed.tree(), &selected_shell) {
         return policy;
     }
