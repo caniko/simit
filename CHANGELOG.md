@@ -11,10 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saves to trusted events, and routes required VM builds to KVM. Native tests
   and publishers cannot select ARC labels directly. Consolidation preserves
   MSRV checks, reserves engine inputs, and serializes ARC gates alongside
-  the Nix matrix.
+  the Nix matrix. Python jobs that need Docker keep their hosted runner
+  and Nix installation.
 - Fixed: `simit offload migrate` preserves local LSP shells and Cargo settings
-  without a verified Harbor replacement. One apply retires combined Rust and
-  `min-free` exports when host-policy retirement is enabled.
+  without a verified Harbor replacement. When `.envrc` exists, migration
+  requires an explicit local flake selection before removing Cargo profile
+  or linker settings. One apply retires combined Rust and `min-free` exports
+  when host-policy retirement is enabled.
 - Added: Crow native Cargo CI can run one aggregate workspace lane, with
   package exclusions and feature selection, shared Cargo state, optional
   compiler caching, and filtered triggers. Native checks now use `--locked`.
