@@ -1072,6 +1072,100 @@ fn offload_migrate_requires_explicit_local_shell_when_envrc_exists() {
 }
 
 #[test]
+fn migration_only_removes_cargo_settings_replaced_by_the_selected_toolchain() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_git_repo(root);
+    fs::create_dir(root.join(".cargo")).unwrap();
+    let config = root.join(".cargo/config.toml");
+    let settings = "[profile.dev]\ndebug = 'line-tables-only'\n\n[target.x86_64-unknown-linux-gnu]\nlinker = 'gcc'\n";
+    let check = |args: &str, shell: &str, keep_profile: bool, keep_linker: bool| {
+        fs::write(
+            root.join("flake.nix"),
+            format!(
+                "{{
+  outputs = inputs@{{ harbor, ... }}: let
+    disabled = (false);
+    enabled = let flag = true; in flag;
+    tc = harbor.lib.rust.mkToolchain {{ {args} }};
+  in {{
+    devShells.x86_64-linux.default = {shell};
+  }};
+}}"
+            ),
+        )
+        .unwrap();
+        fs::write(&config, settings).unwrap();
+        commit_all(root, "select Harbor options");
+        let plan = plan_offload_migration(root, false).unwrap();
+        apply_offload_migration(&plan).unwrap();
+        let after = fs::read_to_string(&config).unwrap();
+        let case = format!("{args} / {shell}");
+        assert_eq!(after.contains("line-tables-only"), keep_profile, "{case}");
+        assert_eq!(after.contains("linker = 'gcc'"), keep_linker, "{case}");
+        assert_eq!(
+            plan.has_manual_review(),
+            keep_profile || keep_linker,
+            "{case}"
+        );
+    };
+
+    for (args, keep_profile, keep_linker) in [
+        (
+            "cargoConfigArgs.enableDevProfileOpts = (false);",
+            true,
+            false,
+        ),
+        ("cargoConfigArgs.enableMold = disabled;", false, true),
+        ("cargoConfigArgs.enableMold = (null);", false, true),
+        (
+            "cargoConfigArgs.enableDevProfileOpts = inputs.flag;",
+            true,
+            false,
+        ),
+        ("cargoConfigArgs.enableMold = !inputs.flag;", false, true),
+        ("cargoConfigArgs = inputs.options;", true, true),
+        (
+            "cargoConfigArgs = { inherit (inputs) enableMold; };",
+            false,
+            true,
+        ),
+        (
+            "cargoConfigArgs = let true = false; in { enableMold = true; };",
+            false,
+            true,
+        ),
+        (
+            "cargoConfigArgs = { enableDevProfileOpts = enabled; enableMold = (true); };",
+            false,
+            false,
+        ),
+    ] {
+        check(args, "tc.craneLib.devShell {}", keep_profile, keep_linker);
+    }
+
+    for (shell, keep_profile, keep_linker) in [
+        (
+            "{ cargoConfigArgs.enableDevProfileOpts = (false); }",
+            true,
+            false,
+        ),
+        ("{ inherit (tc) craneLib; }", false, true),
+        ("{ craneLib = tc.craneLib; }", false, true),
+        ("{ cargoConfig = inputs.config; }", true, true),
+        ("inputs.shellArgs", true, true),
+        ("{}", false, false),
+    ] {
+        check(
+            "cargoConfigArgs.enableMold = (false);",
+            &format!("harbor.lib.rust.mkDevShell {shell}"),
+            keep_profile,
+            keep_linker,
+        );
+    }
+}
+
+#[test]
 fn offload_migrate_preserves_envrc_literals_and_requires_active_harbor_shell_for_cargo_dedup() {
     // 1. Heredoc bodies, multiline quoted values, and single-line string arguments containing
     //    directive-like text must NEVER be rewritten as executable statements.

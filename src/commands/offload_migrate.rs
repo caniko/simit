@@ -1658,12 +1658,15 @@ fn nix_syntax(node: &impl rnix::ast::AstNode) -> &rnix::SyntaxNode {
 
 enum ShellBinding {
     Input,
+    Builtin,
     Local(Expr),
 }
 
 // Resolve only lexical `let` bindings. Searching all descendants by their
 // final attribute name can mistake an unused package or shell for this one.
 fn shell_binding(node: &rnix::SyntaxNode, name: &str) -> Option<ShellBinding> {
+    // Nix booleans and null are identifiers and can be shadowed.
+    let builtin = matches!(name, "true" | "false" | "null");
     for ancestor in node.ancestors().skip(1) {
         if let Some(lambda) = cast_nix_node::<rnix::ast::Lambda>(ancestor.clone()) {
             let matches_name =
@@ -1676,10 +1679,14 @@ fn shell_binding(node: &rnix::SyntaxNode, name: &str) -> Option<ShellBinding> {
                         .and_then(|bind| bind.ident())
                         .is_some_and(matches_name)
                         || pattern.pat_entries().any(|entry| {
-                            entry.default().is_none() && entry.ident().is_some_and(matches_name)
+                            (builtin || entry.default().is_none())
+                                && entry.ident().is_some_and(matches_name)
                         })
                 }
             };
+            if builtin && !input {
+                continue;
+            }
             return input.then_some(ShellBinding::Input);
         }
         if cast_nix_node::<AttrSet>(ancestor.clone()).is_some_and(|set| set.rec_token().is_some()) {
@@ -1709,7 +1716,7 @@ fn shell_binding(node: &rnix::SyntaxNode, name: &str) -> Option<ShellBinding> {
             }
         }
     }
-    None
+    builtin.then_some(ShellBinding::Builtin)
 }
 
 /// Only follow expressions whose return value is statically known. In
@@ -1722,6 +1729,7 @@ fn returned_expr(mut expr: Expr) -> Option<Expr> {
             Expr::LetIn(scope) => scope.body()?,
             Expr::Ident(id) => match shell_binding(nix_syntax(&id), id.ident_token()?.text())? {
                 ShellBinding::Local(value) => value,
+                ShellBinding::Builtin => return Some(Expr::Ident(id)),
                 ShellBinding::Input => return None,
             },
             other => return Some(other),
@@ -1730,14 +1738,17 @@ fn returned_expr(mut expr: Expr) -> Option<Expr> {
     None
 }
 
-fn called_function(expr: Expr) -> Option<rnix::ast::Select> {
+fn called_function(expr: Expr) -> Option<(rnix::ast::Select, Expr)> {
     let Expr::Apply(call) = returned_expr(expr)? else {
         return None;
     };
     let Expr::Select(function) = returned_expr(call.lambda()?)? else {
         return None;
     };
-    function.or_token().is_none().then_some(function)
+    function
+        .or_token()
+        .is_none()
+        .then_some((function, call.argument()?))
 }
 
 fn harbor_call(function: &rnix::ast::Select, makers: &[&str]) -> bool {
@@ -1771,10 +1782,8 @@ fn harbor_call(function: &rnix::ast::Select, makers: &[&str]) -> bool {
     maker.is_some_and(|name| makers.contains(&name.as_str())) && attrs.next().is_none()
 }
 
-fn expr_proves_harbor_cargo_config(expr: Expr) -> bool {
-    let Some(function) = called_function(expr) else {
-        return false;
-    };
+fn constrain_shell(policy: &mut CargoReplacementPolicy, expr: Expr) -> Option<()> {
+    let (function, args) = called_function(expr)?;
     if harbor_call(
         &function,
         &[
@@ -1784,18 +1793,20 @@ fn expr_proves_harbor_cargo_config(expr: Expr) -> bool {
             "mkToolchainShell",
         ],
     ) {
-        return true;
+        return constrain_options(policy, args, HarborArgs::Shell);
     }
     // `tc.craneLib.devShell` only counts when this particular toolchain
     // came from Harbor, not when some other package used `mkToolchain`.
-    function.attrpath().is_some_and(|path| {
-        path.attrs()
-            .map(|attr| nix_attr_name(&attr))
-            .eq(["craneLib", "devShell"])
-    }) && function
-        .expr()
-        .and_then(called_function)
-        .is_some_and(|maker| harbor_call(&maker, &["mkToolchain"]))
+    if !function
+        .attrpath()?
+        .attrs()
+        .map(|attr| nix_attr_name(&attr))
+        .eq(["craneLib", "devShell"])
+    {
+        return None;
+    }
+    constrain_toolchain(policy, function.expr()?)?;
+    constrain_options(policy, args, HarborArgs::Shell)
 }
 
 fn is_nix_system_key(name: &str) -> bool {
@@ -1898,7 +1909,7 @@ fn collect_shell_exprs_from_dev_shells_attr(
         Expr::Apply(_)
             if matches!(selected_shell, "default" | "windows" | "macos" | "cross")
                 && called_function(expr.clone())
-                    .is_some_and(|func| harbor_call(&func, &["mkDevShells"])) =>
+                    .is_some_and(|(func, _)| harbor_call(&func, &["mkDevShells"])) =>
         {
             out.push(expr);
         }
@@ -1945,34 +1956,137 @@ fn extract_selected_shell_exprs(outputs_expr: &Expr, selected_shell: &str) -> Ve
     shell_exprs
 }
 
-fn flake_supplies_harbor_cargo_config(root: &rnix::Root, selected_shell: &str) -> bool {
-    let Some(outputs_expr) = find_flake_outputs_expr(root) else {
-        return false;
-    };
-    let shells = extract_selected_shell_exprs(&outputs_expr, selected_shell);
-    !shells.is_empty() && shells.into_iter().all(expr_proves_harbor_cargo_config)
+fn constrain_toolchain(policy: &mut CargoReplacementPolicy, expr: Expr) -> Option<()> {
+    let (maker, args) = called_function(expr)?;
+    if !harbor_call(&maker, &["mkToolchain"]) {
+        return None;
+    }
+    constrain_options(policy, args, HarborArgs::Toolchain)
 }
 
-fn flake_attr_values(syntax: &rnix::SyntaxNode, attr_name: &str) -> Vec<Expr> {
-    let mut values = Vec::new();
-    for node in syntax.descendants() {
-        if let Some(binding) = cast_nix_node::<rnix::ast::AttrpathValue>(node)
-            && let Some(attrpath) = binding.attrpath()
-            && let Some(val) = binding.value()
-        {
-            let last_name = attrpath.attrs().last().map(|a| nix_attr_name(&a));
-            if last_name.as_deref() == Some(attr_name) {
-                values.push(val);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HarborArgs {
+    Shell,
+    Toolchain,
+    CargoConfig,
+}
+
+// Only inspect the selected shell and its toolchain. A missing option takes
+// Harbor's default; a present but unresolved option is never proof of it.
+fn constrain_options(
+    policy: &mut CargoReplacementPolicy,
+    args: Expr,
+    scope: HarborArgs,
+) -> Option<()> {
+    let Expr::AttrSet(set) = returned_expr(args)? else {
+        return None;
+    };
+    for entry in set.entries() {
+        match entry {
+            Entry::AttrpathValue(binding) => {
+                let path = binding.attrpath()?;
+                let mut attrs = path.attrs();
+                let mut name = attr_segment_name(attrs.next()?)?;
+                if name == "cargoConfigArgs"
+                    && let Some(field) = attrs.next()
+                {
+                    name = attr_segment_name(field)?;
+                }
+                constrain_option(policy, scope, &name, binding.value())?;
+            }
+            Entry::Inherit(inherit) => {
+                for attr in inherit.attrs() {
+                    let name = attr_segment_name(attr)?;
+                    if name == "craneLib"
+                        && scope == HarborArgs::Shell
+                        && let Some(from) = inherit.from()
+                    {
+                        constrain_toolchain(policy, from.expr()?)?;
+                        continue;
+                    }
+                    let value = if inherit.from().is_none()
+                        && let Some(ShellBinding::Local(value)) =
+                            shell_binding(nix_syntax(&inherit), &name)
+                    {
+                        Some(value)
+                    } else {
+                        None
+                    };
+                    constrain_option(policy, scope, &name, value)?;
+                }
             }
         }
     }
-    values
+    Some(())
 }
 
-fn flake_has_attr_value(syntax: &rnix::SyntaxNode, attr_name: &str, expected_value: &str) -> bool {
-    flake_attr_values(syntax, attr_name)
-        .into_iter()
-        .any(|val| val.to_string().trim() == expected_value)
+fn constrain_option(
+    policy: &mut CargoReplacementPolicy,
+    scope: HarborArgs,
+    name: &str,
+    value: Option<Expr>,
+) -> Option<()> {
+    match name {
+        "craneLib" if scope == HarborArgs::Shell => {
+            let Expr::Select(select) = returned_expr(value?)? else {
+                return None;
+            };
+            if select.or_token().is_some() || select.attrpath()?.to_string() != "craneLib" {
+                return None;
+            }
+            constrain_toolchain(policy, select.expr()?)?;
+        }
+        // A custom config replaces the generated config rather than extending it.
+        "cargoConfig" | "rsHarborCargoConfig" => return None,
+        "cargoConfigArgs" => {
+            if scope == HarborArgs::CargoConfig {
+                return None;
+            }
+            constrain_options(policy, value?, HarborArgs::CargoConfig)?;
+        }
+        "enableDevProfileOpts" | "enableMold" | "useMold" => {
+            let literal = value.and_then(returned_expr).and_then(|expr| match expr {
+                Expr::Ident(id) => id.ident_token(),
+                _ => None,
+            });
+            let literal = literal.as_ref().map(rnix::SyntaxToken::text);
+            match (name, literal) {
+                (_, Some("true")) => {}
+                ("enableDevProfileOpts", _) => policy.harbor_dev_profile = false,
+                ("enableMold", Some("null")) => {
+                    policy
+                        .harbor_native_linker_targets
+                        .remove("x86_64-unknown-linux-gnu");
+                }
+                _ => policy.harbor_native_linker_targets.clear(),
+            }
+        }
+        "linker" => {
+            let linker = value
+                .and_then(returned_expr)
+                .as_ref()
+                .and_then(nix_string_literal);
+            if !matches!(linker.as_deref(), Some("clang" | "mold")) {
+                policy.harbor_native_linker_targets.clear();
+            }
+        }
+        "crossTargets" => {
+            if let Some(Expr::List(list)) = value.and_then(returned_expr)
+                && let Some(targets) = list
+                    .items()
+                    .map(|item| nix_string_literal(&returned_expr(item)?))
+                    .collect::<Option<BTreeSet<_>>>()
+            {
+                policy
+                    .harbor_native_linker_targets
+                    .retain(|target| targets.contains(*target));
+            } else {
+                policy.harbor_native_linker_targets.clear();
+            }
+        }
+        _ => {}
+    }
+    Some(())
 }
 
 fn detect_cargo_replacement_policy(
@@ -1992,54 +2106,23 @@ fn detect_cargo_replacement_policy(
     if !parsed.errors().is_empty() {
         return policy;
     }
-    if !flake_supplies_harbor_cargo_config(&parsed.tree(), selected_shell) {
+    let Some(outputs) = find_flake_outputs_expr(&parsed.tree()) else {
+        return policy;
+    };
+    let shells = extract_selected_shell_exprs(&outputs, selected_shell);
+    if shells.is_empty() {
         return policy;
     }
-    let syntax = parsed.syntax();
-    if flake_has_attr_value(&syntax, "cargoConfig", "null")
-        || flake_has_attr_value(&syntax, "cargoConfig", "false")
-        || flake_has_attr_value(&syntax, "rsHarborCargoConfig", "false")
-    {
-        return policy;
-    }
-    let dev_profile_disabled = flake_has_attr_value(&syntax, "enableDevProfileOpts", "false");
-    policy.harbor_dev_profile = !dev_profile_disabled;
-
-    let linker_disabled = flake_has_attr_value(&syntax, "enableMold", "false")
-        || flake_has_attr_value(&syntax, "useMold", "false")
-        || flake_has_attr_value(&syntax, "linker", "\"default\"")
-        || flake_has_attr_value(&syntax, "linker", "\"gcc\"");
-    if !linker_disabled {
-        let mut allowed_targets: BTreeSet<&'static str> =
-            NATIVE_LINUX_TARGETS.iter().copied().collect();
-        if flake_has_attr_value(&syntax, "enableMold", "null") {
-            allowed_targets.remove("x86_64-unknown-linux-gnu");
+    policy.harbor_dev_profile = true;
+    policy
+        .harbor_native_linker_targets
+        .extend(NATIVE_LINUX_TARGETS);
+    for shell in shells {
+        if constrain_shell(&mut policy, shell).is_none() {
+            policy.harbor_dev_profile = false;
+            policy.harbor_native_linker_targets.clear();
+            break;
         }
-        let cross_target_exprs = flake_attr_values(&syntax, "crossTargets");
-        if !cross_target_exprs.is_empty() {
-            for expr in cross_target_exprs {
-                if let Expr::List(list) = expr {
-                    let mut list_targets = BTreeSet::new();
-                    let mut all_literal = true;
-                    for item in list.items() {
-                        if let Some(s) = nix_string_literal(&item) {
-                            list_targets.insert(s);
-                        } else {
-                            all_literal = false;
-                            break;
-                        }
-                    }
-                    if all_literal {
-                        allowed_targets.retain(|t| list_targets.contains(*t));
-                    } else {
-                        allowed_targets.clear();
-                    }
-                } else {
-                    allowed_targets.clear();
-                }
-            }
-        }
-        policy.harbor_native_linker_targets = allowed_targets;
     }
     policy
 }
