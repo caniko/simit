@@ -1365,7 +1365,12 @@ fn infer_expected_primary_ci_files(
             &CiCliOverrides::default(),
             Some(&inference),
         )?;
-        let runner = if marked.is_empty() {
+        let runner = if config.ci.runner_profile.is_some() {
+            resolved_runner_override(resolved.runner.as_deref()).unwrap_or_else(|| {
+                ResolvedRunner::literal(ci::k8s_profile::DEFAULT_HOSTED_UBUNTU_FALLBACK)
+                    .expect("static fallback label")
+            })
+        } else if marked.is_empty() {
             crate::user_config::UserConfig::default()
                 .resolve_ci_runners(
                     platform,
@@ -1391,7 +1396,7 @@ fn infer_expected_primary_ci_files(
             && config.ci_owns_nix_build_matrix(platform)
             && !options.nix_builds.is_empty()
         {
-            files.push(ci::nix_build_matrix_file_with_nix_setup(
+            files.push(ci::nix_build_matrix_file_with_k8s_profile(
                 platform,
                 &runner,
                 &options.nix_builds,
@@ -1400,6 +1405,7 @@ fn infer_expected_primary_ci_files(
                 &options.ci_nix_trusted_public_keys,
                 &config.ci.nix_build,
                 config.ci.nix_setup_action_ref.as_ref(),
+                config.ci.k8s_profile_context(),
             )?);
         }
         if resolved.with_pypi_publish {
@@ -1430,33 +1436,49 @@ fn infer_expected_primary_ci_files(
         if platform == Platform::Gitlab {
             return gitlab_flake_files(&config);
         }
-        let inferred_runner =
-            if config.ci.runner.is_none() && config.ci.nix_system_runners.is_empty() {
-                marked
-                    .iter()
-                    .filter(|workflow| workflow_name(&workflow.relative_path) != Some("pages"))
-                    .find_map(|workflow| literal_runner_labels(&workflow.content))
-                    .filter(|labels| labels.len() == 1)
-                    .and_then(|mut labels| labels.pop())
-            } else {
-                None
-            };
-        let runner = config
-            .ci
-            .runner
-            .as_deref()
-            .or_else(|| {
-                config
-                    .ci
-                    .nix_system_runners
-                    .values()
-                    .next()
-                    .map(String::as_str)
-            })
-            .or(inferred_runner.as_deref())
-            .unwrap_or("ubuntu-latest");
+        let inferred_runner = if config.ci.runner_profile.is_some() {
+            None
+        } else if config.ci.runner.is_none() && config.ci.nix_system_runners.is_empty() {
+            marked
+                .iter()
+                .filter(|workflow| workflow_name(&workflow.relative_path) != Some("pages"))
+                .find_map(|workflow| literal_runner_labels(&workflow.content))
+                .filter(|labels| labels.len() == 1)
+                .and_then(|mut labels| labels.pop())
+        } else {
+            None
+        };
+        let runner = if config.ci.runner_profile.is_some() {
+            config
+                .ci
+                .runner
+                .as_deref()
+                .or_else(|| {
+                    config
+                        .ci
+                        .nix_system_runners
+                        .get("x86_64-linux")
+                        .map(String::as_str)
+                })
+                .unwrap_or(ci::k8s_profile::DEFAULT_HOSTED_UBUNTU_FALLBACK)
+        } else {
+            config
+                .ci
+                .runner
+                .as_deref()
+                .or_else(|| {
+                    config
+                        .ci
+                        .nix_system_runners
+                        .values()
+                        .next()
+                        .map(String::as_str)
+                })
+                .or(inferred_runner.as_deref())
+                .unwrap_or("ubuntu-latest")
+        };
         let runner = ResolvedRunner::literal(runner)?;
-        let generated = ci::nix_flake_ci_file_with_events(
+        let generated = ci::nix_flake_ci_file_with_k8s_profile(
             platform,
             &runner,
             &config.ci.nix_system_runners,
@@ -1464,6 +1486,8 @@ fn infer_expected_primary_ci_files(
             &config.ci.components,
             &config.ci.push_branches,
             config.ci.nix_setup_action_ref.as_ref(),
+            config.ci.k8s_profile_context(),
+            ci::k8s_profile::config_requires_primary_kvm(&config.ci),
         )?;
         let mut files = if config.ci.nix_build.only {
             Vec::new()
@@ -1474,7 +1498,7 @@ fn infer_expected_primary_ci_files(
             && config.ci_owns_nix_build_matrix(platform)
             && !config.ci.nix_builds.is_empty()
         {
-            files.push(ci::nix_build_matrix_file_with_nix_setup(
+            files.push(ci::nix_build_matrix_file_with_k8s_profile(
                 platform,
                 &runner,
                 &config.ci.nix_builds,
@@ -1483,6 +1507,7 @@ fn infer_expected_primary_ci_files(
                 &config.ci_cache_artifacts().trusted_public_keys,
                 &config.ci.nix_build,
                 config.ci.nix_setup_action_ref.as_ref(),
+                config.ci.k8s_profile_context(),
             )?);
         }
         files.extend(crate::commands::init_ci::nix_only_publish_files(
@@ -1557,7 +1582,12 @@ fn infer_expected_primary_ci_files(
     let package_scoped = metadata.workspace_members.len() > 1
         && resolved.workspace_strategy == crate::cli::WorkspaceStrategy::Members;
     let windows_runner = infer_windows_runner(marked);
-    let inferred_ci_runner = if marked.is_empty() {
+    let inferred_ci_runner = if config.ci.runner_profile.is_some() {
+        resolved_runner_override(resolved.runner.as_deref()).unwrap_or_else(|| {
+            ResolvedRunner::literal(ci::k8s_profile::DEFAULT_HOSTED_UBUNTU_FALLBACK)
+                .expect("static fallback label")
+        })
+    } else if marked.is_empty() {
         crate::user_config::UserConfig::default()
             .resolve_ci_runners(
                 platform,
@@ -1581,6 +1611,7 @@ fn infer_expected_primary_ci_files(
     let mut options =
         resolved.ci_options(&config, resolved.with_artifacts, resolved.omnix_ref.clone());
     crate::ci_resolution::apply_cargo_metadata(&mut options, &metadata)?;
+    options.partial_workspace_selection = packages.len() < metadata.workspace_members.len();
     let self_check_runner_override = single_runner_label(&runners.ci);
     let self_check_windows_runner_override = runners.windows.as_ref().and_then(single_runner_label);
     let self_check = ci::SelfCheckOptions {
@@ -1605,32 +1636,80 @@ fn infer_expected_primary_ci_files(
             packages.iter().collect::<Vec<_>>()
         };
     let mut files = Vec::new();
-    for (index, package) in generation_packages.into_iter().enumerate() {
-        let package_options = ci::CiOptions {
-            repository_checks: index == 0,
-            package_scoped,
+    let k8s_consolidated = options
+        .k8s_profile_context()
+        .filter(|k8s| k8s.consolidation == crate::config::K8sConsolidation::Consolidated);
+    if let Some(k8s) = k8s_consolidated {
+        let consolidated_options = ci::CiOptions {
+            repository_checks: true,
+            package_scoped: false,
             publish_crates: options.publish_crates
                 && resolved.publish_strategy == crate::config::PublishStrategy::Members,
-            homebrew: infer_homebrew_options(&config, package, marked)?,
-            chocolatey: infer_chocolatey_options(&config, package, marked)?,
-            scoop: infer_scoop_options(&config, package, marked)?,
             ..options.clone()
         };
-        files.extend(ci::files(ci::FilesRequest {
-            provider: backend.provider(),
-            platform,
-            crow: &config.ci.crow,
-            runtime: resolved.runtime,
-            package,
-            file_suffix: package_scoped.then_some(package.name.as_str()),
-            self_check: ci::SelfCheckOptions {
-                enabled: self_check.enabled && index == 0,
-                ..self_check
-            },
-            runners: &runners,
-            options: package_options,
-            step_runners: &step_runners,
-        })?);
+        let (ci_file, _plan) = ci::consolidation::render_consolidated_rust_workflow(
+            &packages,
+            self_check,
+            &runners,
+            &consolidated_options,
+            k8s,
+        )?;
+        files.push(ci_file);
+        for (index, package) in generation_packages.into_iter().enumerate() {
+            let package_options = ci::CiOptions {
+                repository_checks: index == 0,
+                package_scoped,
+                publish_crates: options.publish_crates
+                    && resolved.publish_strategy == crate::config::PublishStrategy::Members,
+                homebrew: infer_homebrew_options(&config, package, marked)?,
+                chocolatey: infer_chocolatey_options(&config, package, marked)?,
+                scoop: infer_scoop_options(&config, package, marked)?,
+                ..options.clone()
+            };
+            files.extend(ci::non_qualification_files(ci::FilesRequest {
+                provider: backend.provider(),
+                platform,
+                crow: &config.ci.crow,
+                runtime: resolved.runtime,
+                package,
+                file_suffix: package_scoped.then_some(package.name.as_str()),
+                self_check: ci::SelfCheckOptions {
+                    enabled: false,
+                    ..self_check
+                },
+                runners: &runners,
+                options: package_options,
+                step_runners: &step_runners,
+            })?);
+        }
+    } else {
+        for (index, package) in generation_packages.into_iter().enumerate() {
+            let package_options = ci::CiOptions {
+                repository_checks: index == 0,
+                package_scoped,
+                publish_crates: options.publish_crates
+                    && resolved.publish_strategy == crate::config::PublishStrategy::Members,
+                homebrew: infer_homebrew_options(&config, package, marked)?,
+                chocolatey: infer_chocolatey_options(&config, package, marked)?,
+                scoop: infer_scoop_options(&config, package, marked)?,
+                ..options.clone()
+            };
+            files.extend(ci::files(ci::FilesRequest {
+                provider: backend.provider(),
+                platform,
+                crow: &config.ci.crow,
+                runtime: resolved.runtime,
+                package,
+                file_suffix: package_scoped.then_some(package.name.as_str()),
+                self_check: ci::SelfCheckOptions {
+                    enabled: self_check.enabled && index == 0,
+                    ..self_check
+                },
+                runners: &runners,
+                options: package_options,
+                step_runners: &step_runners,
+            })?);
+        }
     }
     if resolved.publish_strategy == crate::config::PublishStrategy::ReleasePlz {
         crate::render::release_plz::validate_backend(backend.provider(), platform)?;
@@ -1692,7 +1771,7 @@ fn infer_expected_primary_ci_files(
         && config.ci_owns_nix_build_matrix(platform)
         && !options.nix_builds.is_empty()
     {
-        files.push(ci::nix_build_matrix_file_with_nix_setup(
+        files.push(ci::nix_build_matrix_file_with_k8s_profile(
             platform,
             &runners.ci,
             &options.nix_builds,
@@ -1701,6 +1780,7 @@ fn infer_expected_primary_ci_files(
             &options.ci_nix_trusted_public_keys,
             &config.ci.nix_build,
             config.ci.nix_setup_action_ref.as_ref(),
+            config.ci.k8s_profile_context(),
         )?);
     }
     if resolved.with_pypi_publish && cargo::has_pyo3_dep(&metadata.packages) {

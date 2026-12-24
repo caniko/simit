@@ -1,4 +1,12 @@
 //! Opt-in Nix groups keep shared dependencies on one runner and retain each gate.
+use super::consolidation::{push_k8s_extra_setup_steps_with_context, resolve_installable_system};
+use super::k8s_profile::{
+    K8sProfileContext, env_references_secrets, hosted_ubuntu_fallback, is_kvm_installable,
+    is_legacy_docker_command, is_oci_installable, partition_hosted_cargo_jobs_clamp_map,
+    push_daemonless_oci_steps_for_groups, push_hosted_cargo_jobs_clamp_step, push_k8s_concurrency,
+    push_k8s_kvm_steps, push_k8s_nix_setup_steps, push_quarantined_nar_output_step,
+    system_leg_runs_on, text_references_secrets, validate_qualification_workflow_security,
+};
 use super::step_conditions::cache_action;
 use super::{
     CHECKOUT_COMPAT_VERSION, CHECKOUT_VERSION, GeneratedFile, NixSetupActionRef, PathBuf, Platform,
@@ -12,9 +20,14 @@ use super::{
 };
 use crate::config::NixBuildConfig;
 use anyhow::ensure;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub(super) fn render(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirror grouped Nix build inputs plus optional K8s runner profile context"
+)]
+pub(super) fn render_with_k8s(
     runner: &ResolvedRunner,
     installables: &[String],
     extra_setup: &[String],
@@ -22,6 +35,7 @@ pub(super) fn render(
     trusted_public_keys: &[String],
     options: &NixBuildConfig,
     nix_setup: Option<&NixSetupActionRef>,
+    k8s: Option<K8sProfileContext>,
 ) -> Result<GeneratedFile> {
     let native_runners = !options.system_runners.is_empty();
     if native_runners {
@@ -68,11 +82,65 @@ pub(super) fn render(
     }
     workflow
         .push_str("  pull_request:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n\n");
-    push_independent_source_concurrency(&mut workflow);
+    if k8s.is_some() {
+        push_k8s_concurrency(&mut workflow);
+    } else {
+        push_independent_source_concurrency(&mut workflow);
+    }
+    let legacy_docker = extra_setup
+        .iter()
+        .chain(&options.extra_setup)
+        .chain(&options.post_build)
+        .chain(&options.post_build_always)
+        .any(|s| is_legacy_docker_command(s));
+    let job_k8s = if legacy_docker { None } else { k8s };
+    let any_classified_kvm = installables
+        .iter()
+        .any(|inst| is_kvm_installable(inst, &options.kvm_installables));
+    let group_is_kvm = |members: &[String]| -> bool {
+        members.iter().any(|inst| {
+            let system = resolve_installable_system(inst, options)
+                .unwrap_or_else(|| "x86_64-linux".to_owned());
+            system == "x86_64-linux"
+                && (is_kvm_installable(inst, &options.kvm_installables)
+                    || (options.kvm && !any_classified_kvm))
+        })
+    };
+    let any_k8s_kvm_group =
+        job_k8s.is_some() && options.groups.values().any(|members| group_is_kvm(members));
+    let k8s_matrix_runner = job_k8s.is_some();
+    let env_pairs: Vec<(String, String)> = options
+        .extra_env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let job_has_secrets = !options.required_secrets.is_empty()
+        || env_references_secrets(&env_pairs)
+        || extra_setup
+            .iter()
+            .chain(&options.extra_setup)
+            .chain(&options.post_build)
+            .chain(&options.post_build_always)
+            .any(|s| text_references_secrets(s));
+    let mut hosted_jobs_clamp: Option<String> = None;
+    let mut filtered_options_storage;
+    let producer_options = if job_k8s.is_some() {
+        let (remaining, clamp) = partition_hosted_cargo_jobs_clamp_map(&options.extra_env);
+        hosted_jobs_clamp = clamp;
+        if hosted_jobs_clamp.is_some() {
+            filtered_options_storage = options.clone();
+            filtered_options_storage.extra_env = remaining;
+            &filtered_options_storage
+        } else {
+            options
+        }
+    } else {
+        options
+    };
     write!(
         workflow,
         "jobs:\n  build:\n    name: build (${{{{ matrix.group }}}})\n    runs-on: {}\n",
-        if native_runners {
+        if native_runners || k8s_matrix_runner {
             "${{ matrix.runner }}".to_owned()
         } else {
             runs_on(runner)
@@ -101,7 +169,48 @@ pub(super) fn render(
             yaml_json_scalar(&serde_json::to_string(members)?)
         )
         .expect("write");
-        if native_runners {
+        if let Some(job_k8s) = job_k8s {
+            let is_kvm = group_is_kvm(members);
+            if native_runners {
+                let system = options.group_system(members)?;
+                let row_runner = system_leg_runs_on(
+                    system,
+                    &options.system_runners[system],
+                    is_kvm,
+                    job_k8s.allow_public_k8s_pool,
+                    job_has_secrets,
+                );
+                write!(
+                    workflow,
+                    "            system: \"{}\"\n            runner: \"{}\"\n",
+                    yaml_double_quote(system),
+                    yaml_double_quote(&row_runner)
+                )
+                .expect("write");
+            } else {
+                let inferred_system = members
+                    .first()
+                    .and_then(|m| resolve_installable_system(m, options))
+                    .unwrap_or_else(|| "x86_64-linux".to_owned());
+                let fallback = hosted_ubuntu_fallback(runner);
+                let row_runner = system_leg_runs_on(
+                    &inferred_system,
+                    fallback,
+                    is_kvm,
+                    job_k8s.allow_public_k8s_pool,
+                    job_has_secrets,
+                );
+                writeln!(
+                    workflow,
+                    "            runner: \"{}\"",
+                    yaml_double_quote(&row_runner)
+                )
+                .expect("write");
+            }
+            if any_k8s_kvm_group || options.kvm {
+                writeln!(workflow, "            kvm: \"{is_kvm}\"").expect("write");
+            }
+        } else if native_runners {
             let system = options.group_system(members)?;
             write!(
                 workflow,
@@ -121,13 +230,20 @@ pub(super) fn render(
         nix_build_action_version(runner, options, CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION),
     );
     workflow.push_str("      - name: Prepare Nix build evidence\n        run: |\n          SIMIT_NIX_BUILD_RESULTS=\"$RUNNER_TEMP/simit-nix-build-${{ strategy.job-index }}\"\n          mkdir -p \"$SIMIT_NIX_BUILD_RESULTS\"\n          printf '%s\\n' \"SIMIT_NIX_BUILD_RESULTS=$SIMIT_NIX_BUILD_RESULTS\" >> \"$GITHUB_ENV\"\n          git rev-parse HEAD > \"$SIMIT_NIX_BUILD_RESULTS/revision\"\n");
-    push_install_nix_step_with_cache(
-        &mut workflow,
-        Platform::Github,
-        substituters,
-        trusted_public_keys,
-        nix_setup,
-    );
+    if let Some(jobs) = &hosted_jobs_clamp {
+        push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
+    }
+    if job_k8s.is_some() {
+        push_k8s_nix_setup_steps(&mut workflow, substituters, trusted_public_keys, nix_setup);
+    } else {
+        push_install_nix_step_with_cache(
+            &mut workflow,
+            Platform::Github,
+            substituters,
+            trusted_public_keys,
+            nix_setup,
+        );
+    }
     if native_runners {
         push_native_nix_runner_step_with_context(&mut workflow, |w| {
             w.push_str("          BASH_ENV: ''\n          ENV: ''\n");
@@ -171,24 +287,42 @@ pub(super) fn render(
           printf '%s  %s\n' "$engine_digest" "$engine_path/bin/simit" > "$SIMIT_NIX_BUILD_RESULTS/engine-executable.sha256"
           printf '%s\n' "SIMIT_CI_ENGINE=$engine_path/bin/simit" >> "$GITHUB_ENV"
 "#);
-    push_engine_cache_save(&mut workflow, &revision);
+    let cache_guard = if k8s.is_some() {
+        super::k8s_profile::TRUSTED_CACHE_GUARD
+    } else {
+        ""
+    };
+    push_engine_cache_save(&mut workflow, &revision, cache_guard);
     push_required_env_step_with_context(&mut workflow, &options.required_secrets, |w| {
-        push_producer_env(w, options);
+        push_producer_env(w, producer_options);
     });
-    if options.kvm {
-        push_hosted_kvm_step(&mut workflow, native_runners);
+    if options.kvm || any_k8s_kvm_group {
+        if job_k8s.is_some() {
+            push_k8s_kvm_steps(&mut workflow, native_runners, true);
+        } else {
+            push_hosted_kvm_step(&mut workflow, native_runners);
+        }
     }
-    push_extra_setup_steps_with_context(&mut workflow, extra_setup, |w| {
-        push_producer_env(w, options);
-    });
-    push_extra_setup_steps_with_context(&mut workflow, &options.extra_setup, |w| {
-        push_producer_env(w, options);
-    });
+    if job_k8s.is_some() {
+        push_k8s_extra_setup_steps_with_context(&mut workflow, extra_setup, |w| {
+            push_producer_env(w, producer_options);
+        });
+        push_k8s_extra_setup_steps_with_context(&mut workflow, &options.extra_setup, |w| {
+            push_producer_env(w, producer_options);
+        });
+    } else {
+        push_extra_setup_steps_with_context(&mut workflow, extra_setup, |w| {
+            push_producer_env(w, producer_options);
+        });
+        push_extra_setup_steps_with_context(&mut workflow, &options.extra_setup, |w| {
+            push_producer_env(w, producer_options);
+        });
+    }
     push_required_env_step_with_context(&mut workflow, &options.required_env, |w| {
-        push_producer_env(w, options);
+        push_producer_env(w, producer_options);
     });
-    nix_dependencies::import(&mut workflow, runner, options, installables)?;
-    push_input_cache_restore(&mut workflow, options);
+    nix_dependencies::import(&mut workflow, runner, producer_options, installables)?;
+    push_input_cache_restore(&mut workflow, producer_options);
     let mut limits = Vec::new();
     if let Some(value) = options.max_jobs {
         limits.extend(["--max-jobs".to_owned(), value.to_string()]);
@@ -197,8 +331,7 @@ pub(super) fn render(
         limits.extend(["--cores".to_owned(), value.to_string()]);
     }
     workflow.push_str("      - name: Build Nix group\n        shell: bash\n        env:\n          SIMIT_NIX_GROUP: ${{ matrix.group }}\n");
-    push_producer_env_lines(&mut workflow, options);
-    // GitHub runs this step from a file. Keep accepted specs in that file and
+    push_producer_env_lines(&mut workflow, producer_options);
     // use Bash's builtin printf, never argv/env. The full workflow has its own cap.
     workflow.push_str("        run: |\n          case \"$SIMIT_NIX_GROUP\" in\n");
     for (name, members) in &options.groups {
@@ -221,8 +354,31 @@ pub(super) fn render(
         ).expect("write");
     }
     workflow.push_str("            *) echo 'Unknown Nix execution group' >&2; exit 1 ;;\n          esac\n          \"$SIMIT_CI_ENGINE\" ci nix-group --spec \"$SIMIT_NIX_BUILD_RESULTS/group-spec.json\"\n");
-    push_input_cache_save(&mut workflow, options);
-    push_diagnostics_fallback(&mut workflow, options);
+    if job_k8s.is_some() {
+        let mut group_oci: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, members) in &options.groups {
+            let oci_members: Vec<String> = members
+                .iter()
+                .filter(|inst| is_oci_installable(inst, &options.oci_installables))
+                .cloned()
+                .collect();
+            if !oci_members.is_empty() {
+                group_oci.insert(name.clone(), oci_members);
+            }
+        }
+        push_daemonless_oci_steps_for_groups(
+            &mut workflow,
+            &group_oci,
+            options.oci_publish_registry.as_deref(),
+        );
+        push_quarantined_nar_output_step(
+            &mut workflow,
+            "nix-group-${{ strategy.job-index }}",
+            true,
+        );
+    }
+    push_input_cache_save(&mut workflow, producer_options, cache_guard);
+    push_diagnostics_fallback(&mut workflow, producer_options);
     write!(
         workflow,
         "      - name: Upload Nix build evidence\n        if: {}\n",
@@ -254,6 +410,7 @@ pub(super) fn render(
         options,
         installables,
         nix_setup,
+        k8s,
     )?;
     push_docs_gate_job(
         &mut workflow,
@@ -268,6 +425,9 @@ pub(super) fn render(
         "grouped Nix build exceeds GitHub's 500000-byte workflow limit (rendered {} bytes)",
         workflow.len()
     );
+    if let Some(k8s) = k8s {
+        validate_qualification_workflow_security(&workflow, k8s.allow_public_k8s_pool)?;
+    }
     Ok(GeneratedFile {
         relative_path: PathBuf::from(".github/workflows/nix-builds.yaml"),
         content: workflow,
@@ -323,7 +483,7 @@ fn push_engine_cache_restore(workflow: &mut String, revision: &str) {
 "#);
 }
 
-fn push_engine_cache_save(workflow: &mut String, revision: &str) {
+fn push_engine_cache_save(workflow: &mut String, revision: &str, guard: &str) {
     workflow.push_str(r#"      - name: Export grouped-build engine
         id: simit-engine-cache-save
         shell: bash
@@ -348,7 +508,7 @@ fn push_engine_cache_save(workflow: &mut String, revision: &str) {
 "#);
     write!(
         workflow,
-        "      - name: Save grouped-build engine\n        if: ${{{{ steps.simit-engine-cache-save.outputs.save == 'true' }}}}\n        uses: {}\n        with:\n          path: ${{{{ runner.temp }}}}/simit-engine-cache\n          key: {}\n",
+        "      - name: Save grouped-build engine\n        if: ${{{{ {guard}steps.simit-engine-cache-save.outputs.save == 'true' }}}}\n        uses: {}\n        with:\n          path: ${{{{ runner.temp }}}}/simit-engine-cache\n          key: {}\n",
         cache_action("save"),
         engine_cache_key(revision)
     ).expect("write");
@@ -444,7 +604,7 @@ fn push_input_cache_restore(workflow: &mut String, options: &NixBuildConfig) {
 }
 
 /// Publish only inputs this job realized, including when a later gate failed.
-fn push_input_cache_save(workflow: &mut String, options: &NixBuildConfig) {
+fn push_input_cache_save(workflow: &mut String, options: &NixBuildConfig, guard: &str) {
     if options.cache_installables.is_empty() {
         return;
     }
@@ -484,7 +644,7 @@ fn push_input_cache_save(workflow: &mut String, options: &NixBuildConfig) {
     for index in 0..options.cache_installables.len() {
         write!(
             workflow,
-            "      - name: Save cached Nix input {index}\n        if: ${{{{ !cancelled() && steps.simit-nix-cache-save.outputs.save-{index} == 'true' }}}}\n        uses: {}\n        with:\n          path: ${{{{ runner.temp }}}}/simit-nix-cache/{index}\n          key: ${{{{ steps.simit-nix-cache.outputs.key-{index} }}}}\n",
+            "      - name: Save cached Nix input {index}\n        if: ${{{{ !cancelled() && {guard}steps.simit-nix-cache-save.outputs.save-{index} == 'true' }}}}\n        uses: {}\n        with:\n          path: ${{{{ runner.temp }}}}/simit-nix-cache/{index}\n          key: ${{{{ steps.simit-nix-cache.outputs.key-{index} }}}}\n",
             cache_action("save")
         ).expect("write");
     }

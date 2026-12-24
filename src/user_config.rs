@@ -558,6 +558,14 @@ pub fn validate_runner_label(value: &str) -> Result<()> {
     if value.is_empty() {
         bail!("runner label cannot be empty");
     }
+    // Catalog runners are reachable only through the profile's event and
+    // repository-variable predicates, never through a literal override.
+    if crate::render::ci::k8s_profile::CANIX_K8S_V1_CATALOG
+        .iter()
+        .any(|runner| runner.label.eq_ignore_ascii_case(value))
+    {
+        bail!("runner label `{value}` conflicts with the canix-k8s-v1 profile catalog");
+    }
     if !value
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))

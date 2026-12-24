@@ -2,7 +2,10 @@
 use super::schema::{
     AdapterRequest, AdapterResponse, Change, Check, Requirement, credential_bytes,
 };
-use crate::render::ci::step_conditions::{PushOutcome, StepCondition, is_optional_step};
+use crate::render::ci::k8s_profile;
+use crate::render::ci::step_conditions::{
+    PushOutcome, StepCondition, is_declared_k8s_runner_scoped_step, is_optional_step,
+};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use serde_json::Value;
@@ -303,13 +306,19 @@ fn step_outcome(step: &serde_yaml::Value, default_branch: bool) -> Result<StepOu
         .context("conditional jobs or steps need a literal predicate")?;
     // Inputs are absent on push, hence false:
     // https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#inputs-context
-    let outcome = StepCondition::parse(condition)
-        .context("conditional jobs or steps require an adapter with a proven push predicate")?
-        .push_outcome();
-    Ok(match outcome {
+    let parsed_condition = StepCondition::parse(condition)
+        .context("conditional jobs or steps require an adapter with a proven push predicate")?;
+    Ok(match parsed_condition.push_outcome() {
         PushOutcome::Runs => StepOutcome::Success,
         PushOutcome::DefaultBranch if default_branch => StepOutcome::Success,
         PushOutcome::DefaultBranch | PushOutcome::Skipped => StepOutcome::Skipped,
+        PushOutcome::RunnerScoped => {
+            ensure!(
+                is_declared_k8s_runner_scoped_step(parsed_condition, step),
+                "runner-scoped condition is only admitted for declared canix-k8s-v1 infrastructure steps"
+            );
+            StepOutcome::Either
+        }
     })
 }
 
@@ -499,7 +508,7 @@ fn push_workflow(path: &str, file: &Value, branch: Option<&str>) -> Result<bool>
             .context("missing workflow jobs")?;
         ensure!(!jobs.is_empty(), "empty workflow job inventory");
         let mut gated = false;
-        for job in jobs.values() {
+        for (id, job) in jobs {
             if let Some(source) = job.get("if") {
                 let needs = job
                     .get("needs")
@@ -515,7 +524,17 @@ fn push_workflow(path: &str, file: &Value, branch: Option<&str>) -> Result<bool>
                     .iter()
                     .map(|need| need.as_str().context("invalid conditional job need"))
                     .collect::<Result<Vec<_>>>()?;
-                let condition = crate::render::ci::docs_gate_condition(&extras);
+                // Consolidated ARC gates wait for the preceding job to finish,
+                // not to succeed: keep collecting outcomes after a failure.
+                let ordered_gate = yaml["concurrency"]["group"].as_str()
+                    == Some(k8s_profile::K8S_CONCURRENCY_GROUP)
+                    && id.as_str().is_some_and(|id| id.starts_with("gate-"))
+                    && matches!(extras.as_slice(), [prior] if *prior == "test" || prior.starts_with("gate-"));
+                let condition = crate::render::ci::docs_gate_condition(if ordered_gate {
+                    &[]
+                } else {
+                    &extras
+                });
                 ensure!(
                     source.as_str() == Some(condition.as_str()),
                     "unsupported docs-only job condition in {path}; regenerate the workflow with this simit release"
@@ -578,12 +597,14 @@ fn admit_concurrency(
             .is_some_and(|patterns| patterns.len() == 1 && patterns[0].as_str() == Some("**"));
     let prebuild = group
         == "${{ github.workflow_ref }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-prebuild";
+    let k8s_profile_group = group == k8s_profile::K8S_CONCURRENCY_GROUP;
     // ponytail: prove only these path/ref-scoped forms (including generated CI).
     // Other expressions need a provider-native concurrency evaluator. Even
     // cancel-in-progress:false replaces pending runs in a shared group.
     ensure!(
         (aggregate
             || prebuild
+            || k8s_profile_group
             || matches!(
                 group,
                 "${{ github.workflow_ref }}"
@@ -593,7 +614,20 @@ fn admit_concurrency(
             ))
             && concurrency
                 .get("cancel-in-progress")
-                .is_none_or(|value| value.as_bool().is_some() || (prebuild && matches!(value.as_str(), Some("${{ !inputs.release && (github.event_name == 'push' || github.event_name == 'pull_request') }}" | "${{ github.event_name == 'push' || github.event_name == 'pull_request' }}")))),
+                .is_none_or(|value| {
+                    value.as_bool().is_some()
+                        || (k8s_profile_group
+                            && value.as_str()
+                                == Some(k8s_profile::K8S_CONCURRENCY_CANCEL_IN_PROGRESS))
+                        || (prebuild
+                            && matches!(
+                                value.as_str(),
+                                Some(
+                                    "${{ !inputs.release && (github.event_name == 'push' || github.event_name == 'pull_request') }}"
+                                        | "${{ github.event_name == 'push' || github.event_name == 'pull_request' }}"
+                                )
+                            ))
+                }),
         "workflow concurrency is not provably isolated by workflow path and qualification ref"
     );
     Ok(())
@@ -761,20 +795,31 @@ fn admit_new_workflows(
                 .collect::<BTreeSet<_>>()
         })
         .collect::<Vec<_>>();
-    let names = |kind: &str| -> Result<BTreeSet<String>> {
-        let inventory = list(&format!("{endpoint}/actions/{kind}"), kind, get)?;
-        Ok(inventory[kind]
+    let secrets = {
+        let inventory = list(&format!("{endpoint}/actions/secrets"), "secrets", get)?;
+        inventory["secrets"]
             .as_array()
-            .with_context(|| format!("missing {kind} inventory"))?
+            .context("missing secrets inventory")?
             .iter()
             .filter_map(|entry| entry["name"].as_str())
             .map(str::to_owned)
-            .collect())
+            .collect::<BTreeSet<_>>()
     };
-    let defined = [
-        ("secrets.", names("secrets")?),
-        ("vars.", names("variables")?),
-    ];
+    let variable_values = {
+        let inventory = list(&format!("{endpoint}/actions/variables"), "variables", get)?;
+        inventory["variables"]
+            .as_array()
+            .context("missing variables inventory")?
+            .iter()
+            .filter_map(|entry| {
+                let name = entry["name"].as_str()?;
+                let value = entry["value"].as_str().unwrap_or("");
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let variable_names: BTreeSet<String> = variable_values.keys().cloned().collect();
+    let defined = [("secrets.", secrets), ("vars.", variable_names)];
     let plan = request.plan.as_ref().context("missing admission plan")?;
     let mut missing = BTreeSet::new();
     for file in &plan.files {
@@ -791,7 +836,7 @@ fn admit_new_workflows(
             .context("missing workflow jobs")?
             .values()
         {
-            for labels in runner_labels(job)? {
+            for labels in runner_labels(job, &variable_values)? {
                 let wanted = labels
                     .iter()
                     .map(|label| label.to_ascii_lowercase())
@@ -805,7 +850,9 @@ fn admit_new_workflows(
         }
         for (prefix, names) in &defined {
             for name in references(&file.content, prefix)? {
-                if name != "GITHUB_TOKEN" && !names.contains(name) {
+                let optional_k8s_toggle =
+                    *prefix == "vars." && k8s_profile::is_k8s_catalog_enable_var(name);
+                if name != "GITHUB_TOKEN" && !optional_k8s_toggle && !names.contains(name) {
                     missing.insert(format!("{prefix}{name}"));
                 }
             }
@@ -821,7 +868,10 @@ fn admit_new_workflows(
 
 /// The literal label sets a job can request, one per static matrix value when
 /// `runs-on` is a `${{ matrix.KEY }}` indirection.
-fn runner_labels(job: &serde_yaml::Value) -> Result<Vec<Vec<String>>> {
+fn runner_labels(
+    job: &serde_yaml::Value,
+    variable_values: &BTreeMap<String, String>,
+) -> Result<Vec<Vec<String>>> {
     let runs_on = &job["runs-on"];
     let values = match runs_on
         .as_str()
@@ -843,20 +893,40 @@ fn runner_labels(job: &serde_yaml::Value) -> Result<Vec<Vec<String>>> {
     };
     let mut sets = Vec::new();
     for value in values {
-        let labels = match value {
-            serde_yaml::Value::String(label) => vec![label],
-            serde_yaml::Value::Sequence(items) => items
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()
-                .context("runs-on needs literal labels")?,
+        let mut expanded: Vec<Vec<String>> = Vec::new();
+        match value {
+            serde_yaml::Value::String(label) => {
+                if let Some((fallback, specs)) = k8s_profile::parse_k8s_runs_on_specs(&label) {
+                    expanded.push(vec![fallback.to_owned()]);
+                    for spec in specs {
+                        if variable_values
+                            .get(spec.enable_var)
+                            .is_some_and(|v| v == "true")
+                        {
+                            expanded.push(vec![spec.label.to_owned()]);
+                        }
+                    }
+                } else {
+                    expanded.push(vec![label]);
+                }
+            }
+            serde_yaml::Value::Sequence(items) => {
+                let labels = items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .context("runs-on needs literal labels")?;
+                expanded.push(labels);
+            }
             _ => anyhow::bail!("runs-on needs literal labels"),
-        };
-        ensure!(
-            !labels.is_empty() && labels.iter().all(|label| !label.contains("${{")),
-            "runs-on needs literal labels"
-        );
-        sets.push(labels);
+        }
+        for labels in expanded {
+            ensure!(
+                !labels.is_empty() && labels.iter().all(|label| !label.contains("${{")),
+                "runs-on needs literal labels"
+            );
+            sets.push(labels);
+        }
     }
     ensure!(!sets.is_empty(), "runs-on needs literal labels");
     Ok(sets)
@@ -2666,6 +2736,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn generated_k8s_profile_concurrency_and_catalog_runs_on_are_admitted_fail_closed() {
+        use crate::{
+            cli::{CiProvider, Platform, Runtime},
+            config::RunnerProfile,
+            render::ci::{self, CiOptions, FilesRequest, SelfCheckOptions},
+            user_config::{ResolvedCiRunners, ResolvedRunner},
+        };
+        let package = serde_json::from_value(json!({
+            "id":"demo", "name":"demo", "version":"0.1.0", "manifest_path":"/demo/Cargo.toml"
+        }))
+        .unwrap();
+        let runner = ResolvedRunner {
+            name: None,
+            labels: vec!["ubuntu-24.04".into()],
+        };
+        let runners = ResolvedCiRunners {
+            ci: runner.clone(),
+            release: runner,
+            windows: None,
+        };
+        let files = ci::primary_files(FilesRequest {
+            provider: CiProvider::Actions,
+            platform: Platform::Github,
+            crow: &CrowCiConfig::default(),
+            runtime: Runtime::Nix,
+            package: &package,
+            file_suffix: None,
+            self_check: SelfCheckOptions {
+                enabled: false,
+                release: false,
+                runner_override: None,
+                windows_runner_override: None,
+                packages: &[],
+                workspace: false,
+            },
+            runners: &runners,
+            step_runners: &BTreeMap::default(),
+            options: CiOptions {
+                runner_profile: Some(RunnerProfile::CanixK8sV1),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let generated = &files[0];
+        let path = generated.relative_path.to_str().unwrap();
+        let source = |content: &str| {
+            json!({"path":path,"type":"file","encoding":"base64",
+            "content":base64::engine::general_purpose::STANDARD.encode(content)})
+        };
+        // Generated k8s profile workflow passes push_workflow admission (concurrency + step outcomes).
+        assert!(push_workflow(path, &source(&generated.content), Some("trunk")).unwrap());
+        let options = CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            k8s_consolidation: crate::config::K8sConsolidation::Consolidated,
+            with_nix_cargo_cache: true,
+            required_gates: ["one", "two"]
+                .into_iter()
+                .map(|id| {
+                    serde_json::from_value(json!({"id": id, "run": "nix build .#test"})).unwrap()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let (serial, _) = ci::consolidation::render_consolidated_rust_workflow(
+            &[package],
+            SelfCheckOptions {
+                enabled: false,
+                release: false,
+                runner_override: None,
+                windows_runner_override: None,
+                packages: &[],
+                workspace: false,
+            },
+            &runners,
+            &options,
+            options.k8s_profile_context().unwrap(),
+        )
+        .unwrap();
+        assert!(push_workflow(path, &source(&serial.content), Some("trunk")).unwrap());
+        // Static catalog runs-on expression resolves to hosted fallback when toggle is unset,
+        // and ALSO requires the ARC scale-set label when its enable variable is `"true"`.
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&generated.content).unwrap();
+        let empty_vars = BTreeMap::new();
+        let labels = runner_labels(&parsed["jobs"]["test"], &empty_vars).unwrap();
+        assert_eq!(labels, vec![vec!["ubuntu-24.04".to_owned()]]);
+        let enabled_vars =
+            BTreeMap::from([("CANIX_K8S_CPU_V1_ENABLED".to_owned(), "true".to_owned())]);
+        let enabled_labels = runner_labels(&parsed["jobs"]["test"], &enabled_vars).unwrap();
+        assert_eq!(
+            enabled_labels,
+            vec![
+                vec!["ubuntu-24.04".to_owned()],
+                vec!["canix-k8s-cpu-v1".to_owned()],
+            ]
+        );
+        // Arbitrary non-catalog expression still fails closed!
+        let mut arbitrary_job = parsed["jobs"]["test"].clone();
+        arbitrary_job["runs-on"] =
+            serde_yaml::Value::String("${{ github.event.pull_request.title }}".into());
+        assert!(runner_labels(&arbitrary_job, &empty_vars).is_err());
+        // Arbitrary qualification step guarded by runner.environment == 'self-hosted' is REJECTED!
+        let arbitrary_step: serde_yaml::Value = serde_yaml::from_str(
+            "name: Run tests\nif: ${{ runner.environment == 'self-hosted' }}\nrun: cargo test\n",
+        )
+        .unwrap();
+        assert!(step_outcome(&arbitrary_step, true).is_err());
+        // Mutating cancel-in-progress to cancel protected pushes fails concurrency admission!
+        let unsafe_cancel = generated.content.replace(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            "cancel-in-progress: ${{ github.event_name == 'push' }}",
+        );
+        assert_ne!(unsafe_cancel, generated.content);
+        assert!(push_workflow(path, &source(&unsafe_cancel), Some("trunk")).is_err());
     }
 
     #[test]

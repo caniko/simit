@@ -629,6 +629,7 @@ mod tests {
                     kind: kind.map(str::to_owned),
                     optional: false,
                     uses_default_features: true,
+                    features: Vec::new(),
                     target: None,
                     rename: None,
                     req: None,

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use super::GENERATED_WORKFLOW_MARKER;
+use super::step_conditions::{PushOutcome, StepCondition};
 use crate::config::CiConfig;
 use crate::project::GeneratedFile;
 
@@ -56,6 +57,14 @@ fn workflow_steps(files: &[GeneratedFile]) -> Result<Vec<(String, String, String
                 .into_iter()
                 .flatten()
             {
+                if step
+                    .get("if")
+                    .and_then(serde_yaml::Value::as_str)
+                    .and_then(StepCondition::parse)
+                    .is_some_and(|cond| cond.push_outcome() == PushOutcome::RunnerScoped)
+                {
+                    continue;
+                }
                 let (Some(name), Some(run)) = (
                     step.get("name").and_then(serde_yaml::Value::as_str),
                     step.get("run").and_then(serde_yaml::Value::as_str),
@@ -232,6 +241,22 @@ step() {{\n\
 }}\n\n"
         )
     };
+    // Each replayed step runs in a separate Bash process. Give them one
+    // private directory even if the caller itself runs inside Actions.
+    if workflows_per_command
+        .keys()
+        .any(|cmd| cmd.contains("$RUNNER_TEMP/"))
+    {
+        script.push_str(
+            r#"if [ "$list" = 0 ]; then
+  RUNNER_TEMP="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/simit-local.XXXXXXXX")"
+  trap 'rm -rf -- "$RUNNER_TEMP"' EXIT
+  export RUNNER_TEMP
+fi
+
+"#,
+        );
+    }
     let mut seen = std::collections::BTreeSet::new();
     for (label, name, command) in &steps {
         if !seen.insert(command.as_str()) {

@@ -21,6 +21,7 @@ pub mod init_homebrew_tap;
 pub mod init_release;
 pub mod init_scoop_bucket;
 pub mod man;
+pub mod offload_migrate;
 pub mod projects;
 pub mod projects_facts;
 pub mod projects_update;

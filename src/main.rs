@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 
-use simit::cli::{Cli, Commands, DistAction, HooksAction, InitAction};
+use simit::cli::{Cli, Commands, DistAction, HooksAction, InitAction, OffloadAction};
 use simit::commands;
 
 fn main() {
@@ -29,6 +29,12 @@ fn main() {
         if let Some(upgrade_exit) = err.downcast_ref::<commands::upgrade::UpgradeExit>() {
             eprintln!("simit: {upgrade_exit}");
             std::process::exit(upgrade_exit.code());
+        }
+        if let Some(offload_exit) =
+            err.downcast_ref::<commands::offload_migrate::OffloadMigrateExit>()
+        {
+            eprintln!("simit: {offload_exit}");
+            std::process::exit(offload_exit.code());
         }
         eprintln!("simit: {err:#}");
         let code = 1;
@@ -83,6 +89,9 @@ fn run() -> Result<()> {
         Commands::Projects(command) => commands::projects::run(command),
         Commands::Monorepo(command) => simit::monorepo::run(command),
         Commands::Upgrade(command) => commands::upgrade::run(command),
+        Commands::Offload(command) => match command.action {
+            OffloadAction::Migrate(command) => commands::offload_migrate::run(&command),
+        },
         Commands::Completions(command) => commands::completions::run(command),
         Commands::Man(command) => commands::man::run(command),
     }
