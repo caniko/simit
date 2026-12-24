@@ -287,7 +287,12 @@ pub(super) fn render_with_k8s(
           printf '%s  %s\n' "$engine_digest" "$engine_path/bin/simit" > "$SIMIT_NIX_BUILD_RESULTS/engine-executable.sha256"
           printf '%s\n' "SIMIT_CI_ENGINE=$engine_path/bin/simit" >> "$GITHUB_ENV"
 "#);
-    push_engine_cache_save(&mut workflow, &revision);
+    let cache_guard = if k8s.is_some() {
+        super::k8s_profile::TRUSTED_CACHE_GUARD
+    } else {
+        ""
+    };
+    push_engine_cache_save(&mut workflow, &revision, cache_guard);
     push_required_env_step_with_context(&mut workflow, &options.required_secrets, |w| {
         push_producer_env(w, producer_options);
     });
@@ -372,7 +377,7 @@ pub(super) fn render_with_k8s(
             true,
         );
     }
-    push_input_cache_save(&mut workflow, producer_options);
+    push_input_cache_save(&mut workflow, producer_options, cache_guard);
     push_diagnostics_fallback(&mut workflow, producer_options);
     write!(
         workflow,
@@ -478,7 +483,7 @@ fn push_engine_cache_restore(workflow: &mut String, revision: &str) {
 "#);
 }
 
-fn push_engine_cache_save(workflow: &mut String, revision: &str) {
+fn push_engine_cache_save(workflow: &mut String, revision: &str, guard: &str) {
     workflow.push_str(r#"      - name: Export grouped-build engine
         id: simit-engine-cache-save
         shell: bash
@@ -503,7 +508,7 @@ fn push_engine_cache_save(workflow: &mut String, revision: &str) {
 "#);
     write!(
         workflow,
-        "      - name: Save grouped-build engine\n        if: ${{{{ steps.simit-engine-cache-save.outputs.save == 'true' }}}}\n        uses: {}\n        with:\n          path: ${{{{ runner.temp }}}}/simit-engine-cache\n          key: {}\n",
+        "      - name: Save grouped-build engine\n        if: ${{{{ {guard}steps.simit-engine-cache-save.outputs.save == 'true' }}}}\n        uses: {}\n        with:\n          path: ${{{{ runner.temp }}}}/simit-engine-cache\n          key: {}\n",
         cache_action("save"),
         engine_cache_key(revision)
     ).expect("write");
@@ -599,7 +604,7 @@ fn push_input_cache_restore(workflow: &mut String, options: &NixBuildConfig) {
 }
 
 /// Publish only inputs this job realized, including when a later gate failed.
-fn push_input_cache_save(workflow: &mut String, options: &NixBuildConfig) {
+fn push_input_cache_save(workflow: &mut String, options: &NixBuildConfig, guard: &str) {
     if options.cache_installables.is_empty() {
         return;
     }
@@ -639,7 +644,7 @@ fn push_input_cache_save(workflow: &mut String, options: &NixBuildConfig) {
     for index in 0..options.cache_installables.len() {
         write!(
             workflow,
-            "      - name: Save cached Nix input {index}\n        if: ${{{{ !cancelled() && steps.simit-nix-cache-save.outputs.save-{index} == 'true' }}}}\n        uses: {}\n        with:\n          path: ${{{{ runner.temp }}}}/simit-nix-cache/{index}\n          key: ${{{{ steps.simit-nix-cache.outputs.key-{index} }}}}\n",
+            "      - name: Save cached Nix input {index}\n        if: ${{{{ !cancelled() && {guard}steps.simit-nix-cache-save.outputs.save-{index} == 'true' }}}}\n        uses: {}\n        with:\n          path: ${{{{ runner.temp }}}}/simit-nix-cache/{index}\n          key: ${{{{ steps.simit-nix-cache.outputs.key-{index} }}}}\n",
             cache_action("save")
         ).expect("write");
     }

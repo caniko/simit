@@ -633,10 +633,11 @@ pub fn run(command: InitCiCommand) -> Result<()> {
         )?);
     }
     if !command.primary_only && !cfg.ci.native_tests.is_empty() {
-        files.push(ci::native_tests_file(
+        files.push(ci::native_tests_file_with_k8s_profile(
             &options.push_branches,
             ci::rust_toolchain_channel(workspace_root).as_deref(),
             &cfg.ci.native_tests,
+            cfg.ci.k8s_profile_context(),
         )?);
     }
     files.extend(prebuild_files(&cfg, cfg.ci.crow.format)?);
@@ -1494,10 +1495,11 @@ fn run_nix_only_at(command: &InitCiCommand, workspace_root: &Path) -> Result<()>
             )?);
         }
         if !command.primary_only && !cfg.ci.native_tests.is_empty() {
-            files.push(ci::native_tests_file(
+            files.push(ci::native_tests_file_with_k8s_profile(
                 &cfg.ci.push_branches,
                 ci::rust_toolchain_channel(workspace_root).as_deref(),
                 &cfg.ci.native_tests,
+                cfg.ci.k8s_profile_context(),
             )?);
         }
         files.extend(prebuild_files(&cfg, cfg.ci.crow.format)?);

@@ -508,7 +508,7 @@ fn push_workflow(path: &str, file: &Value, branch: Option<&str>) -> Result<bool>
             .context("missing workflow jobs")?;
         ensure!(!jobs.is_empty(), "empty workflow job inventory");
         let mut gated = false;
-        for job in jobs.values() {
+        for (id, job) in jobs {
             if let Some(source) = job.get("if") {
                 let needs = job
                     .get("needs")
@@ -524,7 +524,17 @@ fn push_workflow(path: &str, file: &Value, branch: Option<&str>) -> Result<bool>
                     .iter()
                     .map(|need| need.as_str().context("invalid conditional job need"))
                     .collect::<Result<Vec<_>>>()?;
-                let condition = crate::render::ci::docs_gate_condition(&extras);
+                // Consolidated ARC gates wait for the preceding job to finish,
+                // not to succeed: keep collecting outcomes after a failure.
+                let ordered_gate = yaml["concurrency"]["group"].as_str()
+                    == Some(k8s_profile::K8S_CONCURRENCY_GROUP)
+                    && id.as_str().is_some_and(|id| id.starts_with("gate-"))
+                    && matches!(extras.as_slice(), [prior] if *prior == "test" || prior.starts_with("gate-"));
+                let condition = crate::render::ci::docs_gate_condition(if ordered_gate {
+                    &[]
+                } else {
+                    &extras
+                });
                 ensure!(
                     source.as_str() == Some(condition.as_str()),
                     "unsupported docs-only job condition in {path}; regenerate the workflow with this simit release"
@@ -2780,6 +2790,34 @@ mod tests {
         };
         // Generated k8s profile workflow passes push_workflow admission (concurrency + step outcomes).
         assert!(push_workflow(path, &source(&generated.content), Some("trunk")).unwrap());
+        let options = CiOptions {
+            runner_profile: Some(RunnerProfile::CanixK8sV1),
+            k8s_consolidation: crate::config::K8sConsolidation::Consolidated,
+            with_nix_cargo_cache: true,
+            required_gates: ["one", "two"]
+                .into_iter()
+                .map(|id| {
+                    serde_json::from_value(json!({"id": id, "run": "nix build .#test"})).unwrap()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let (serial, _) = ci::consolidation::render_consolidated_rust_workflow(
+            &[package],
+            SelfCheckOptions {
+                enabled: false,
+                release: false,
+                runner_override: None,
+                windows_runner_override: None,
+                packages: &[],
+                workspace: false,
+            },
+            &runners,
+            &options,
+            options.k8s_profile_context().unwrap(),
+        )
+        .unwrap();
+        assert!(push_workflow(path, &source(&serial.content), Some("trunk")).unwrap());
         // Static catalog runs-on expression resolves to hosted fallback when toggle is unset,
         // and ALSO requires the ARC scale-set label when its enable variable is `"true"`.
         let parsed: serde_yaml::Value = serde_yaml::from_str(&generated.content).unwrap();

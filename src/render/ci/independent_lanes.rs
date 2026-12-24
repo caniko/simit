@@ -194,6 +194,7 @@ pub(super) fn render(
                     self_check,
                     &rust_options,
                 );
+                super::push_nix_cargo_cache_save(&mut workflow, options);
                 push_sccache_stats_step(&mut workflow, platform, Runtime::Nix);
             }
         }
@@ -210,7 +211,7 @@ pub(super) fn render(
         package,
         runners,
         options,
-        true,
+        super::GateSchedule::Parallel,
     );
     trim_trailing_blank_lines(&mut workflow);
     push_docs_gate_job(

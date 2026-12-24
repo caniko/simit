@@ -997,6 +997,9 @@ pub fn plan_consolidated_rust_ci(
         !selected.is_empty(),
         "consolidated Rust CI requires at least one non-excluded package"
     );
+    for package in &selected {
+        options.validate_msrv(package)?;
+    }
     let owned_selected: Vec<Package> = selected.iter().map(|pkg| (*pkg).clone()).collect();
     let before_inventory = compute_unconsolidated_inventory(
         &owned_selected,
@@ -1485,6 +1488,7 @@ pub fn plan_consolidated_nix_groups(
         !installables.is_empty(),
         "consolidated Nix group planning requires at least one installable"
     );
+    base.validate_runtime_inputs(crate::config::K8sConsolidation::Consolidated)?;
     let before = {
         let mut inv = GateInventory::default();
         append_nix_installable_gates(&mut inv, installables, base);
@@ -1613,8 +1617,12 @@ pub fn render_consolidated_rust_workflow(
         "consolidated K8s Rust workflow requires runner_profile = \"canix-k8s-v1\""
     );
     let mut repo_options = options.clone();
+    repo_options.runner_profile = Some(k8s.profile);
+    repo_options.k8s_consolidation = crate::config::K8sConsolidation::Consolidated;
+    repo_options.allow_public_k8s_pool = k8s.allow_public_k8s_pool;
     repo_options.repository_checks = true;
     repo_options.package_scoped = false;
+    let options = &repo_options;
     let plan = plan_consolidated_rust_ci(packages, &repo_options, self_check.enabled)?;
     let representative = packages
         .iter()
@@ -1688,11 +1696,7 @@ pub fn render_consolidated_rust_workflow(
     workflow.push_str("    steps:\n");
     let checkout_version =
         github_action_version(Some(&runners.ci), CHECKOUT_VERSION, CHECKOUT_COMPAT_VERSION);
-    if options.independent_lanes {
-        super::push_source_head_checkout_with_version(&mut workflow, checkout_version);
-    } else {
-        push_k8s_checkout_step(&mut workflow, checkout_version);
-    }
+    push_k8s_checkout_step(&mut workflow, checkout_version);
     if let Some(jobs) = &hosted_jobs_clamp {
         push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
     }
@@ -1884,6 +1888,7 @@ pub fn render_consolidated_rust_workflow(
     if job_k8s.is_some() {
         push_quarantined_nar_output_step(&mut workflow, "ci", false);
     }
+    super::push_nix_cargo_cache_save(&mut workflow, options);
     push_sccache_stats_step(&mut workflow, Platform::Github, Runtime::Nix);
     push_required_gate_jobs(
         &mut workflow,
@@ -1891,8 +1896,8 @@ pub fn render_consolidated_rust_workflow(
         Runtime::Nix,
         representative,
         runners,
-        &repo_options,
-        true,
+        options,
+        super::GateSchedule::Consolidated,
     );
     trim_trailing_blank_lines(&mut workflow);
     push_docs_gate_job(&mut workflow, Platform::Github, checkout_version, None);

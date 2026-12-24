@@ -1419,15 +1419,25 @@ impl NixBuildConfig {
     }
 
     /// Generator-owned environment and retained scripts must stay runtime data.
-    pub(crate) fn validate_runtime_inputs(&self) -> Result<()> {
+    pub(crate) fn validate_runtime_inputs(&self, consolidation: K8sConsolidation) -> Result<()> {
+        let grouped = !self.groups.is_empty() || consolidation == K8sConsolidation::Consolidated;
         for name in self.extra_env.keys() {
             if name.starts_with("SIMIT_DEPENDENCY_") || name.starts_with("SIMIT_NIX_CACHE_") {
                 bail!(
                     "simit project config: [ci.nix_build].extra_env cannot override reserved generator variable {name}"
                 );
             }
+            if grouped
+                && (name.starts_with("SIMIT_CI_")
+                    || name.starts_with("SIMIT_NIX_")
+                    || name == "INSTALLABLES")
+            {
+                bail!(
+                    "simit project config: grouped [ci.nix_build].extra_env cannot override reserved runtime variable {name}"
+                );
+            }
         }
-        if !self.groups.is_empty() {
+        if grouped {
             for (name, values) in [
                 ("post_build", &self.post_build),
                 ("post_build_always", &self.post_build_always),
@@ -6155,7 +6165,7 @@ fn validate_nix_build_config(config: &ProjectConfig) -> Result<()> {
         bail!("simit project config: [ci.nix_build].only requires the Nix runtime");
     }
     options.validate_push_tags()?;
-    options.validate_runtime_inputs()?;
+    options.validate_runtime_inputs(ci.effective_k8s_consolidation())?;
     options.validate_system_runners(&ci.nix_builds)?;
     options.validate_groups(&ci.nix_builds)?;
     for (name, number, min, max) in [
@@ -6215,15 +6225,6 @@ fn validate_nix_build_config(config: &ProjectConfig) -> Result<()> {
         if name == "SIMIT_NIX_BUILD_RESULTS" {
             bail!(
                 "simit project config: [ci.nix_build].extra_env cannot override SIMIT_NIX_BUILD_RESULTS"
-            );
-        }
-        if !options.groups.is_empty()
-            && (name.starts_with("SIMIT_CI_")
-                || name.starts_with("SIMIT_NIX_")
-                || name == "INSTALLABLES")
-        {
-            bail!(
-                "simit project config: grouped [ci.nix_build].extra_env cannot override reserved runtime variable {name}"
             );
         }
     }

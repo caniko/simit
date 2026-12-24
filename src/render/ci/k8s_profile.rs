@@ -97,6 +97,7 @@ macro_rules! trusted_event {
 }
 /// Exact trusted-event predicate for `canix-k8s-v1` routing and publication.
 pub const TRUSTED_EVENT_PREDICATE: &str = trusted_event!();
+pub(super) const TRUSTED_CACHE_GUARD: &str = concat!("(", trusted_event!(), ") && ");
 pub(super) const NAR_PUBLISH_PREDICATE: &str = concat!(
     "runner.environment == 'self-hosted' && steps.canix-k8s-preflight.outputs.sandbox == 'true' && (",
     trusted_event!(),
@@ -423,6 +424,20 @@ pub fn is_kvm_installable(installable: &str, explicit_kvm: &[String]) -> bool {
         || leaf.ends_with("_systemd")
 }
 
+/// Only classify installable arguments to `nix build`, not a VM name in
+/// a message, script path or an evaluation-only command.
+pub(super) fn builds_kvm_installable(command: &str, explicit_kvm: &[String]) -> bool {
+    command.split([';', '|', '&', '\n']).any(|segment| {
+        let mut words = shlex::Shlex::new(segment);
+        let Some(program) = words.find(|word| !word.contains('=')) else {
+            return false;
+        };
+        (program == "nix" || program.ends_with("/nix"))
+            && words.next().as_deref() == Some("build")
+            && words.any(|word| word.contains('#') && is_kvm_installable(&word, explicit_kvm))
+    })
+}
+
 /// Classify whether a Nix installable is a daemonless Nix OCI image output
 /// (`pkgs.dockerTools` in `SynDB`, `nexus`, `em_recon`, `canix-toolbelt`, etc.).
 ///
@@ -618,12 +633,18 @@ pub fn config_requires_primary_kvm(ci: &crate::config::CiConfig) -> bool {
 }
 
 /// Extract every static GitHub Actions secret name referenced via `secrets.NAME`,
-/// `secrets['NAME']`, or `secrets["NAME"]`. Fails closed with an error if a
-/// dynamic/computed `secrets[...]` expression is encountered.
+/// `secrets['NAME']`, or `secrets["NAME"]`. Fail closed when an expression
+/// accesses the whole context or a computed name.
 pub fn extract_secret_references(content: &str) -> Result<BTreeSet<String>> {
     let is_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
     let mut names = BTreeSet::new();
-    for (start, _) in content.match_indices("secrets") {
+    for (start, _) in content.match_indices(['s', 'S']) {
+        let Some(token) = content[start..].get(.."secrets".len()) else {
+            continue;
+        };
+        if !token.eq_ignore_ascii_case("secrets") {
+            continue;
+        }
         let prev_ok = content[..start]
             .chars()
             .next_back()
@@ -631,13 +652,19 @@ pub fn extract_secret_references(content: &str) -> Result<BTreeSet<String>> {
         if !prev_ok {
             continue;
         }
-        let rest = &content[start + "secrets".len()..];
+        let rest = &content[start + token.len()..];
+        if rest.starts_with(is_word) {
+            continue;
+        }
+        let rest = rest.trim_start();
         if let Some(after_dot) = rest.strip_prefix('.') {
+            let after_dot = after_dot.trim_start();
             let end = after_dot.find(|ch| !is_word(ch)).unwrap_or(after_dot.len());
             let name = &after_dot[..end];
-            if !name.is_empty() {
-                names.insert(name.to_owned());
+            if name.is_empty() {
+                bail!("non-literal `secrets` property is not permitted under canix-k8s-v1");
             }
+            names.insert(name.to_owned());
         } else if let Some(after_bracket) = rest.strip_prefix('[') {
             let trimmed = after_bracket.trim_start();
             let quote = trimmed.chars().next().filter(|&c| c == '\'' || c == '"');
@@ -656,13 +683,17 @@ pub fn extract_secret_references(content: &str) -> Result<BTreeSet<String>> {
                     );
                 }
             }
+        } else if rest.starts_with("}}")
+            || rest.starts_with([')', ']', ',', '!', '=', '&', '|', '<', '>'])
+                && (content[..start].trim_end().ends_with('(') || content[..start].contains("${{"))
+        {
+            bail!("whole `secrets` context is not permitted under canix-k8s-v1");
         }
     }
     Ok(names)
 }
 
-/// Whether `text` references any GitHub Actions secret via dot notation,
-/// bracket notation, or dynamic indexing (fails closed as `true` on dynamic indexing).
+/// Detect static, dynamic and whole-context secret references, failing closed.
 pub fn text_references_secrets(text: &str) -> bool {
     match extract_secret_references(text) {
         Ok(names) => !names.is_empty(),
@@ -685,19 +716,9 @@ pub fn push_k8s_concurrency(workflow: &mut String) {
     .expect("write");
 }
 
-/// Emit dual-path checkout (`persist-credentials: false` always enforced on
-/// `canix-k8s-v1` qualification jobs).
+/// Bind every profile qualification job to the same revision as Nix receipts.
 pub fn push_k8s_checkout_step(workflow: &mut String, version: &str) {
-    workflow.push_str("      - name: Checkout\n");
-    push_action_uses(
-        workflow,
-        Platform::Github,
-        None,
-        "checkout",
-        version,
-        super::CHECKOUT_COMPAT_VERSION,
-    );
-    workflow.push_str("        with:\n          persist-credentials: false\n\n");
+    super::push_source_head_checkout_with_version(workflow, version);
 }
 
 /// Emit the fast ARC self-hosted image preflight step

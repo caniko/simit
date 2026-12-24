@@ -1043,6 +1043,10 @@ fn scope1_security_and_classification_regressions() {
         r#"TOKEN = "${{ secrets['ATTIC_TOKEN'] }}""#,
         r#"TOKEN = "${{ secrets[\"GARAGE_WRITE_TOKEN\"] }}""#,
         r#"TOKEN = "${{ secrets[inputs.secret_name] }}""#,
+        r#"TOKEN = "${{ toJSON(secrets) }}""#,
+        r#"TOKEN = "${{ format('{0}', toJSON(SeCrEtS )) }}""#,
+        r#"TOKEN = "${{ secrets }}""#,
+        r#"TOKEN = "${{ SECRETS . ATTIC_TOKEN }}""#,
     ] {
         let cfg_text = format!(
             r#"[ci]
@@ -1076,6 +1080,15 @@ jobs:
     assert!(
         k8s_profile::validate_qualification_workflow_security(&bracket_public_wf, true).is_err()
     );
+    let whole_context = bracket_public_wf.replace("secrets['CUSTOM_TOKEN']", "toJSON(secrets)");
+    assert!(k8s_profile::text_references_secrets(
+        "${{ toJSON(secrets) }}"
+    ));
+    assert!(k8s_profile::text_references_secrets("toJSON( secrets )"));
+    assert!(k8s_profile::validate_qualification_workflow_security(&whole_context, true).is_err());
+    assert!(!k8s_profile::text_references_secrets(
+        "${{ inputs.secrets }}"
+    ));
 
     // 2. Folded YAML `runs-on: >-` with untrusted event payload or non-catalog expr fails closed.
     let folded_payload_wf = r"name: CI
@@ -2505,5 +2518,261 @@ app = [".#checks.x86_64-linux.app"]
             wf.content
         );
         assert!(wf.content.contains("persist-credentials: false"));
+    }
+}
+
+#[test]
+fn native_tests_and_marketplace_publishers_cannot_select_catalog_runners() {
+    for section in [
+        "[[ci.native_tests]]\nid = 'native'",
+        "[vscode]\nextension_dir = 'extension'",
+        "[jetbrains]\nplugin_xml_id = 'com.example.plugin'",
+    ] {
+        for profile in [
+            "",
+            "runner_profile = 'canix-k8s-v1'\nallow_public_k8s_pool = true",
+        ] {
+            let config =
+                format!("[ci]\nplatform = 'github'\nruntime = 'nix'\n{profile}\n{section}\n");
+            load_project_config_toml(&format!("{config}runner = 'ubuntu-latest'\n")).unwrap();
+            for label in [
+                CANIX_K8S_CPU_V1.label,
+                CANIX_K8S_KVM_V1.label,
+                CANIX_K8S_PUBLIC_V1.label,
+                "CANIX-K8S-PUBLIC-V1",
+            ] {
+                let err =
+                    load_project_config_toml(&format!("{config}runner = '{label}'\n")).unwrap_err();
+                assert!(
+                    err.to_string().contains("profile catalog"),
+                    "{section}: {err:#}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn implicit_groups_reject_reserved_inputs_and_retained_expressions() {
+    for name in ["SIMIT_CI_ENGINE", "SIMIT_NIX_PLAN", "INSTALLABLES"] {
+        let config = format!(
+            "[ci]\nrunner_profile = 'canix-k8s-v1'\nk8s_consolidation = 'consolidated'\nnix_builds = ['.#app']\n[ci.nix_build.extra_env]\n{name} = './other'\n"
+        );
+        let err = load_project_config_toml(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("reserved runtime variable"),
+            "{err:#}"
+        );
+        let build = NixBuildConfig {
+            extra_env: BTreeMap::from([(name.into(), "./other".into())]),
+            ..Default::default()
+        };
+        assert!(plan_consolidated_nix_groups(&[".#app".into()], &build).is_err());
+    }
+    let build = NixBuildConfig {
+        post_build: vec!["echo ${{ github.ref }}".into()],
+        ..Default::default()
+    };
+    assert!(plan_consolidated_nix_groups(&[".#app".into()], &build).is_err());
+}
+
+#[test]
+fn consolidation_checks_msrv_for_every_selected_member() {
+    let packages = [
+        sample_package("valid", BTreeMap::new(), false, false, Some("1.88")),
+        sample_package("missing", BTreeMap::new(), false, false, None),
+    ];
+    let mut options = CiOptions {
+        with_msrv: true,
+        ..Default::default()
+    };
+    let error = plan_consolidated_rust_ci(&packages, &options, false).unwrap_err();
+    assert!(
+        error.to_string().contains("package.rust-version"),
+        "{error:#}"
+    );
+    options.exclude_packages.push("missing".into());
+    let plan = plan_consolidated_rust_ci(&packages, &options, false).unwrap();
+    assert!(plan.recorded_steps.iter().any(|step| {
+        step.gate_id == "pkg:valid:msrv"
+            && step.command.contains("nix develop .#msrv -c cargo check")
+    }));
+}
+
+fn assert_profile_checkouts(workflow: &serde_yaml::Value) {
+    for (id, job) in workflow["jobs"].as_mapping().unwrap() {
+        if id == "changes" {
+            continue;
+        }
+        let checkout = job["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"] == "Checkout")
+            .unwrap();
+        assert_eq!(
+            checkout["with"]["repository"],
+            "${{ github.event.pull_request.head.repo.full_name || github.repository }}",
+            "{id:?}"
+        );
+        assert_eq!(
+            checkout["with"]["ref"], "${{ github.event.pull_request.head.sha || github.sha }}",
+            "{id:?}"
+        );
+        assert_eq!(checkout["with"]["persist-credentials"], false);
+    }
+}
+
+fn assert_trusted_cache_saves(job: &serde_yaml::Value, expected: usize) {
+    let mut saves = 0;
+    let mut restores = 0;
+    for step in job["steps"].as_sequence().unwrap() {
+        let Some(action) = step["uses"].as_str() else {
+            continue;
+        };
+        assert!(!action.starts_with("actions/cache@"), "{action}");
+        if action.starts_with("actions/cache/save@") {
+            let condition = step["if"].as_str().unwrap();
+            assert!(
+                condition.contains(k8s_profile::TRUSTED_EVENT_PREDICATE),
+                "{condition}"
+            );
+            saves += 1;
+        } else if action.starts_with("actions/cache/restore@") {
+            assert!(step.get("if").is_none());
+            restores += 1;
+        }
+    }
+    assert_eq!((restores, saves), (expected, expected));
+}
+
+#[test]
+fn profile_jobs_share_source_head_bound_arc_fanout_and_save_only_on_trusted_events() {
+    for (mode, independent) in [
+        ("placement-only", true),
+        ("placement-only", false),
+        ("consolidated", false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'demo'\nversion = '0.1.0'\nedition = '2024'\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        let mut config = format!(
+            r#"[ci]
+platform = "github"
+provider = "actions"
+runtime = "nix"
+runner_profile = "canix-k8s-v1"
+k8s_consolidation = "{mode}"
+allow_public_k8s_pool = true
+independent_lanes = {independent}
+with_nix_cargo_cache = true
+nix_builds = [".#app", ".#special"]
+[[ci.native_tests]]
+id = "windows"
+runner = "windows-2025"
+[[ci.target_smokes]]
+id = "cross"
+runner = "macos-15"
+nix_build = ".#cross"
+run = "./smoke"
+[[ci.required_gates]]
+id = "first"
+run = "nix build .#app"
+[[ci.required_gates]]
+id = "second"
+run = "nix eval .#nixosTests.x86_64-linux.protected-pool"
+[[ci.required_gates]]
+id = "vm"
+run = "nix build .#nixosTests.x86_64-linux.protected-pool"
+[[ci.required_gates]]
+id = "custom"
+run = "nix build --no-link '.#special'"
+[ci.nix_build]
+kvm_installables = [".#special"]
+"#
+        );
+        if mode == "consolidated" {
+            config.push_str("capture_results = true\ncache_installables = ['.#deps']\n[ci.nix_build.groups]\napps = ['.#app', '.#special']\n");
+        }
+        fs::write(root.join("simit.toml"), config).unwrap();
+        let out = common::simit()
+            .current_dir(root)
+            .args(["init", "ci", "--platform", "github", "--runtime", "nix"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let workflow = |name: &str| {
+            let text =
+                fs::read_to_string(root.join(format!(".github/workflows/{name}.yaml"))).unwrap();
+            let parsed = serde_yaml::from_str(&text).unwrap();
+            assert_profile_checkouts(&parsed);
+            parsed
+        };
+        let ci = workflow("ci");
+        let jobs = &ci["jobs"];
+        let matrix = workflow("nix-builds");
+        let smoke = workflow("target-smokes");
+        assert_eq!(
+            workflow("native-tests")["jobs"]["native-test-windows"]["runs-on"],
+            "windows-2025"
+        );
+        assert_trusted_cache_saves(&jobs[if independent { "rust" } else { "test" }], 1);
+        for id in ["gate-vm", "gate-custom"] {
+            let job = &jobs[id];
+            assert_eq!(
+                job["runs-on"],
+                k8s_profile::kvm_runs_on_expr("ubuntu-latest")
+            );
+            for name in ["Verify ARC KVM capability", "Enable hosted KVM"] {
+                assert!(
+                    job["steps"]
+                        .as_sequence()
+                        .unwrap()
+                        .iter()
+                        .any(|step| step["name"] == name)
+                );
+            }
+        }
+        for id in ["gate-first", "gate-second"] {
+            assert!(
+                jobs[id]["runs-on"]
+                    .as_str()
+                    .unwrap()
+                    .contains(CANIX_K8S_CPU_V1.label)
+            );
+        }
+        if mode == "consolidated" {
+            let mut previous = "test";
+            for id in ["gate-first", "gate-second", "gate-vm", "gate-custom"] {
+                assert_eq!(
+                    jobs[id]["needs"],
+                    serde_yaml::to_value(["changes", previous]).unwrap()
+                );
+                assert_eq!(jobs[id]["if"], jobs["test"]["if"]);
+                previous = id;
+            }
+            assert_eq!(matrix["jobs"]["build"]["strategy"]["max-parallel"], 1);
+            assert_eq!(
+                smoke["jobs"]["build-target-smoke-cross"]["runs-on"],
+                "ubuntu-latest"
+            );
+            assert_trusted_cache_saves(&matrix["jobs"]["build"], 2);
+        } else {
+            assert_eq!(
+                jobs["gate-first"]["needs"],
+                serde_yaml::to_value(["changes"]).unwrap()
+            );
+        }
     }
 }
