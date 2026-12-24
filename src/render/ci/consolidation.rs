@@ -1629,15 +1629,7 @@ pub fn render_consolidated_rust_workflow(
         .find(|pkg| !options.exclude_packages.contains(&pkg.name))
         .expect("plan_consolidated_rust_ci validated non-empty packages");
 
-    let legacy_docker_primary = options
-        .check_command
-        .as_deref()
-        .is_some_and(is_legacy_docker_command)
-        || options
-            .extra_setup
-            .iter()
-            .any(|s| is_legacy_docker_command(s));
-    let job_k8s = (!legacy_docker_primary).then_some(k8s);
+    let job_k8s = (!options.primary_requires_docker()).then_some(k8s);
     let primary_needs_kvm = job_k8s.is_some()
         && options.k8s_kvm_primary
         && if options.independent_lanes {

@@ -9125,6 +9125,62 @@ fn forgejo_python_uv_ci_uses_nix_checks() {
 }
 
 #[test]
+fn python_ci_keeps_docker_setup_and_nix_installation_on_hosted_runners() {
+    use std::fmt::Write as _;
+
+    for (setup, hosted_only) in [("docker info", true), ("uv --version", false)] {
+        let temp = init_python_project();
+        let config = temp.path().join("simit.toml");
+        let mut contents = read(&config);
+        writeln!(
+            contents,
+            "runner_profile = 'canix-k8s-v1'\nrunner = 'ubuntu-24.04'\nextra_setup = ['{setup}']"
+        )
+        .unwrap();
+        fs::write(config, contents).unwrap();
+        let output = simit()
+            .current_dir(temp.path())
+            .args(["init", "ci", "--platform", "github"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let workflow = read(&temp.path().join(".github/workflows/ci.yaml"));
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&workflow).unwrap();
+        let job = &yaml["jobs"]["test"];
+        let steps = job["steps"].as_sequence().unwrap();
+        assert!(steps.iter().any(|step| step["run"] == setup));
+        let install = steps
+            .iter()
+            .find(|step| step["name"] == "Install Nix")
+            .unwrap();
+        if hosted_only {
+            assert_eq!(job["runs-on"], "ubuntu-24.04");
+            assert!(install.get("if").is_none());
+            assert!(!workflow.contains("ARC image preflight"));
+            assert!(!workflow.contains("quarantined NAR output"));
+        } else {
+            assert!(
+                job["runs-on"]
+                    .as_str()
+                    .unwrap()
+                    .contains("canix-k8s-cpu-v1")
+            );
+            assert!(install.get("if").is_some());
+            assert!(workflow.contains("ARC image preflight"));
+        }
+        assert!(workflow.contains("github.event.pull_request.head.sha || github.sha"));
+        assert_eq!(
+            simit::registry::audit_ci(temp.path()).unwrap().status,
+            simit::registry::FeatureStatus::Managed
+        );
+    }
+}
+
+#[test]
 fn python_ci_component_selection_is_granular() {
     let temp = init_python_project();
     fs::write(

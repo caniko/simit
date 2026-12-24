@@ -379,6 +379,13 @@ impl CiOptions {
         })
     }
 
+    fn primary_requires_docker(&self) -> bool {
+        self.check_command
+            .iter()
+            .chain(&self.extra_setup)
+            .any(|command| k8s_profile::is_legacy_docker_command(command))
+    }
+
     fn validate_msrv(&self, package: &Package) -> Result<()> {
         if self.with_msrv && package.rust_version.is_none() {
             bail!(
@@ -3310,7 +3317,8 @@ fn python_ci_workflow(
     workflow.push_str("  test:\n");
     push_docs_gate_keys(&mut workflow, platform, &[]);
     workflow.push_str("    runs-on: ");
-    if let Some(k8s) = k8s {
+    let job_k8s = k8s.filter(|_| !options.primary_requires_docker());
+    if let Some(job_k8s) = job_k8s {
         let has_secrets = !options.required_secrets.is_empty()
             || k8s_profile::env_references_secrets(&options.extra_env)
             || options
@@ -3319,7 +3327,7 @@ fn python_ci_workflow(
                 .any(|s| k8s_profile::text_references_secrets(s));
         workflow.push_str(&k8s_profile::cpu_runs_on_expr(
             k8s_profile::hosted_ubuntu_fallback(runner),
-            k8s.allow_public_k8s_pool,
+            job_k8s.allow_public_k8s_pool,
             has_secrets,
         ));
     } else {
@@ -3328,7 +3336,7 @@ fn python_ci_workflow(
     workflow.push('\n');
     let mut hosted_jobs_clamp: Option<String> = None;
     let filtered_env: Vec<(String, String)>;
-    let job_env = if k8s.is_some() {
+    let job_env = if job_k8s.is_some() {
         let (remaining, clamp) = k8s_profile::partition_hosted_cargo_jobs_clamp(&options.extra_env);
         hosted_jobs_clamp = clamp;
         filtered_env = remaining;
@@ -3350,7 +3358,7 @@ fn python_ci_workflow(
         k8s_profile::push_hosted_cargo_jobs_clamp_step(&mut workflow, jobs);
     }
     push_required_env_step(&mut workflow, &options.required_env);
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         k8s_profile::push_k8s_nix_setup_steps(
             &mut workflow,
             &options.ci_nix_substituters,
@@ -3397,7 +3405,7 @@ fn python_ci_workflow(
         workflow.push_str("\n\n");
     }
 
-    if k8s.is_some() {
+    if job_k8s.is_some() {
         k8s_profile::push_quarantined_nar_output_step(&mut workflow, "python-ci", false);
     }
     trim_trailing_blank_lines(&mut workflow);
@@ -3634,15 +3642,7 @@ fn ci_workflow_single_job(
     workflow.push_str("  test:\n");
     push_member_job_name(&mut workflow, package, options, "test");
     push_docs_gate_keys(&mut workflow, platform, &[]);
-    let legacy_docker_primary = options
-        .check_command
-        .as_deref()
-        .is_some_and(k8s_profile::is_legacy_docker_command)
-        || options
-            .extra_setup
-            .iter()
-            .any(|s| k8s_profile::is_legacy_docker_command(s));
-    let job_k8s = if legacy_docker_primary { None } else { k8s };
+    let job_k8s = k8s.filter(|_| !options.primary_requires_docker());
     let primary_needs_kvm = job_k8s.is_some()
         && runtime == Runtime::Nix
         && options.k8s_kvm_primary
