@@ -1571,8 +1571,8 @@ fn scope3_consolidation_limits_local_ci_explicit_groups_and_preflight_exec_regre
             .contains("cargo package -p opt-feat --allow-dirty --list")
     }));
 
-    // 5. 64-crate workspace stays strictly <= 20,000 chars per step `run:` via batching,
-    //    uses `${RUNNER_TEMP:-${TMPDIR:-/tmp}}`, and works with `ci::local::render`.
+    // 5. The 64-crate workspace batches commands below the step limit and
+    // omits runner-only publishing from local replay.
     let many_pkgs: Vec<Package> = (0..64)
         .map(|i| {
             sample_package(
@@ -1615,7 +1615,6 @@ fn scope3_consolidation_limits_local_ci_explicit_groups_and_preflight_exec_regre
     )
     .expect("64-crate consolidated workflow must succeed within per-step limits");
     assert!(many_wf.content.contains("(batch 1/"));
-    assert!(many_wf.content.contains("${RUNNER_TEMP:-${TMPDIR:-/tmp}}"));
     let parsed_many: serde_yaml::Value = serde_yaml::from_str(&many_wf.content).expect("yaml");
     for step in parsed_many["jobs"]["test"]["steps"].as_sequence().unwrap() {
         if let Some(run) = step.get("run").and_then(serde_yaml::Value::as_str) {
@@ -1635,11 +1634,6 @@ fn scope3_consolidation_limits_local_ci_explicit_groups_and_preflight_exec_regre
         !local_script
             .content
             .contains("Emit quarantined NAR output list")
-    );
-    assert!(
-        local_script
-            .content
-            .contains("${RUNNER_TEMP:-${TMPDIR:-/tmp}}")
     );
 
     // 6. Explicit user [ci.nix_build.groups] are preserved (splitting ONLY a mixed KVM/CPU group).
@@ -2574,6 +2568,79 @@ fn implicit_groups_reject_reserved_inputs_and_retained_expressions() {
         ..Default::default()
     };
     assert!(plan_consolidated_nix_groups(&[".#app".into()], &build).is_err());
+}
+
+#[test]
+fn local_consolidated_replays_isolate_gate_files_and_clean_up() {
+    let root = TempDir::new().unwrap();
+    let shared = root.path().join("shared tmp");
+    fs::create_dir(&shared).unwrap();
+    // Run the second repository between the first one's initialization and
+    // inventory read. Neither run inherits the other's temporary directory.
+    for (name, nested) in [
+        (
+            "first",
+            "env -u RUNNER_TEMP bash ../second/scripts/ci-local.sh",
+        ),
+        ("second", ""),
+    ] {
+        let (workflow, _) = render_consolidated_rust_workflow(
+            &[sample_package(name, BTreeMap::new(), false, false, None)],
+            disabled_self_check(),
+            &default_runners("ubuntu-24.04"),
+            &CiOptions {
+                partial_workspace_selection: true,
+                ..CiOptions::default()
+            },
+            K8sProfileContext::new(
+                RunnerProfile::CanixK8sV1,
+                K8sConsolidation::Consolidated,
+                false,
+            ),
+        )
+        .unwrap();
+        let ci = simit::config::CiConfig {
+            single_pass: name == "second",
+            local_gate_steps: vec![simit::config::LocalGateStep {
+                name: "Check inventory".into(),
+                run: format!(
+                    r#"dir="${{RUNNER_TEMP:-$TMPDIR}}"
+printf '%s\n' {name} >> "$dir/simit-gate-outcomes.tsv"
+{nested}
+grep -Fx 'pkg:{name}:test' "$dir/simit-expected-gates.txt"
+grep -Fx '{name}' "$dir/simit-gate-outcomes.tsv""#
+                ),
+            }],
+            ..Default::default()
+        };
+        let script = ci::local::local_gate_script(&[workflow], &ci).unwrap();
+        let path = root.path().join(name).join(script.relative_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, script.content).unwrap();
+    }
+
+    let mut replay = std::process::Command::new("bash");
+    replay
+        .arg(root.path().join("first/scripts/ci-local.sh"))
+        .env_remove("RUNNER_TEMP")
+        .env("TMPDIR", &shared)
+        .env(
+            "SIMIT_LOCAL_ONLY",
+            "^Initialize consolidated|^Check inventory$",
+        );
+    let result = replay.output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(fs::read_dir(&shared).unwrap().next().is_none());
+
+    // A partial replay must not accept results from a previous invocation.
+    let failure = replay
+        .env("RUNNER_TEMP", &shared)
+        .env("SIMIT_LOCAL_ONLY", "^Assert all consolidated")
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("missing expected gate list"));
+    assert!(fs::read_dir(&shared).unwrap().next().is_none());
 }
 
 #[test]

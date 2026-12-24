@@ -1727,12 +1727,12 @@ pub fn render_consolidated_rust_workflow(
     }
 
     // Chunk consolidated step scripts well below GitHub Actions' 21,000-character
-    // per-step `run:` limit, and fall back from RUNNER_TEMP to TMPDIR / /tmp for
-    // local script replays (`scripts/ci-local.sh`).
+    // per-step `run:` limit. Actions and ci-local.sh both provide a private
+    // RUNNER_TEMP shared by the initialization, execution and assertion steps.
     let max_step_run_bytes: usize = 14_000;
     if !plan.recorded_steps.is_empty() {
-        let init_header_first = "          set -euo pipefail\n          gate_tmp=\"${RUNNER_TEMP:-${TMPDIR:-/tmp}}\"\n          expected=\"$gate_tmp/simit-expected-gates.txt\"\n          outcomes=\"$gate_tmp/simit-gate-outcomes.tsv\"\n          : > \"$expected\"\n          : > \"$outcomes\"\n";
-        let init_header_next = "          set -euo pipefail\n          gate_tmp=\"${RUNNER_TEMP:-${TMPDIR:-/tmp}}\"\n          expected=\"$gate_tmp/simit-expected-gates.txt\"\n";
+        let init_header_first = "          set -euo pipefail\n          expected=\"$RUNNER_TEMP/simit-expected-gates.txt\"\n          outcomes=\"$RUNNER_TEMP/simit-gate-outcomes.tsv\"\n          : > \"$expected\"\n          : > \"$outcomes\"\n";
+        let init_header_next = "          set -euo pipefail\n          expected=\"$RUNNER_TEMP/simit-expected-gates.txt\"\n";
         let mut init_batches: Vec<String> = Vec::new();
         let mut current = init_header_first.to_owned();
         for step in &plan.recorded_steps {
@@ -1805,7 +1805,7 @@ pub fn render_consolidated_rust_workflow(
     // Execute all planned workspace/per-package gates sequentially inside the
     // single warm pod, chunked below GitHub's 21,000-character per-step cap.
     if !plan.recorded_steps.is_empty() {
-        let run_header = "          set -euo pipefail\n          gate_tmp=\"${RUNNER_TEMP:-${TMPDIR:-/tmp}}\"\n          outcomes=\"$gate_tmp/simit-gate-outcomes.tsv\"\n          failed=0\n          run_gate() {\n            local gate_id=\"$1\"\n            local cmd=\"$2\"\n            echo \"::group::Gate $gate_id\"\n            if bash -euo pipefail -c \"$cmd\"; then\n              printf '%s\\tpass\\n' \"$gate_id\" >> \"$outcomes\"\n            else\n              printf '%s\\tfail\\n' \"$gate_id\" >> \"$outcomes\"\n              failed=1\n            fi\n            echo \"::endgroup::\"\n          }\n";
+        let run_header = "          set -euo pipefail\n          outcomes=\"$RUNNER_TEMP/simit-gate-outcomes.tsv\"\n          failed=0\n          run_gate() {\n            local gate_id=\"$1\"\n            local cmd=\"$2\"\n            echo \"::group::Gate $gate_id\"\n            if bash -euo pipefail -c \"$cmd\"; then\n              printf '%s\\tpass\\n' \"$gate_id\" >> \"$outcomes\"\n            else\n              printf '%s\\tfail\\n' \"$gate_id\" >> \"$outcomes\"\n              failed=1\n            fi\n            echo \"::endgroup::\"\n          }\n";
         let run_footer = "          exit \"$failed\"\n\n";
         let mut run_batches: Vec<String> = Vec::new();
         let mut current = run_header.to_owned();
@@ -1871,7 +1871,7 @@ pub fn render_consolidated_rust_workflow(
     if !plan.recorded_steps.is_empty() {
         write!(
             workflow,
-            "      - name: Assert all consolidated gate outcomes\n        if: {}\n        shell: bash\n        run: |\n          set -euo pipefail\n          gate_tmp=\"${{RUNNER_TEMP:-${{TMPDIR:-/tmp}}}}\"\n          expected=\"$gate_tmp/simit-expected-gates.txt\"\n          outcomes=\"$gate_tmp/simit-gate-outcomes.tsv\"\n          test -s \"$expected\" || {{ echo \"FATAL: missing expected gate list\" >&2; exit 1; }}\n          test -s \"$outcomes\" || {{ echo \"FATAL: missing consolidated gate outcomes ledger\" >&2; exit 1; }}\n          missing=0\n          failed=0\n          while IFS= read -r gate_id; do\n            [ -n \"$gate_id\" ] || continue\n            status=\"$(awk -F'\\t' -v id=\"$gate_id\" '$1 == id {{ s = $2 }} END {{ print s }}' \"$outcomes\")\"\n            if [ -z \"$status\" ]; then\n              echo \"FATAL: missing consolidated gate outcome: $gate_id\" >&2\n              missing=$((missing + 1))\n            elif [ \"$status\" != \"pass\" ]; then\n              echo \"FATAL: failed consolidated gate outcome: $gate_id ($status)\" >&2\n              failed=$((failed + 1))\n            fi\n          done < \"$expected\"\n          if [ \"$missing\" -ne 0 ] || [ \"$failed\" -ne 0 ]; then\n            echo \"FATAL: consolidated gate assertion failed (missing=$missing failed=$failed)\" >&2\n            exit 1\n          fi\n\n",
+            "      - name: Assert all consolidated gate outcomes\n        if: {}\n        shell: bash\n        run: |\n          set -euo pipefail\n          expected=\"$RUNNER_TEMP/simit-expected-gates.txt\"\n          outcomes=\"$RUNNER_TEMP/simit-gate-outcomes.tsv\"\n          test -s \"$expected\" || {{ echo \"FATAL: missing expected gate list\" >&2; exit 1; }}\n          test -s \"$outcomes\" || {{ echo \"FATAL: missing consolidated gate outcomes ledger\" >&2; exit 1; }}\n          missing=0\n          failed=0\n          while IFS= read -r gate_id; do\n            [ -n \"$gate_id\" ] || continue\n            status=\"$(awk -F'\\t' -v id=\"$gate_id\" '$1 == id {{ s = $2 }} END {{ print s }}' \"$outcomes\")\"\n            if [ -z \"$status\" ]; then\n              echo \"FATAL: missing consolidated gate outcome: $gate_id\" >&2\n              missing=$((missing + 1))\n            elif [ \"$status\" != \"pass\" ]; then\n              echo \"FATAL: failed consolidated gate outcome: $gate_id ($status)\" >&2\n              failed=$((failed + 1))\n            fi\n          done < \"$expected\"\n          if [ \"$missing\" -ne 0 ] || [ \"$failed\" -ne 0 ]; then\n            echo \"FATAL: consolidated gate assertion failed (missing=$missing failed=$failed)\" >&2\n            exit 1\n          fi\n\n",
             StepCondition::NotCancelled.wrapped()
         )
         .expect("write");

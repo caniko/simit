@@ -241,6 +241,22 @@ step() {{\n\
 }}\n\n"
         )
     };
+    // Each replayed step runs in a separate Bash process. Give them one
+    // private directory even if the caller itself runs inside Actions.
+    if workflows_per_command
+        .keys()
+        .any(|cmd| cmd.contains("$RUNNER_TEMP/"))
+    {
+        script.push_str(
+            r#"if [ "$list" = 0 ]; then
+  RUNNER_TEMP="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/simit-local.XXXXXXXX")"
+  trap 'rm -rf -- "$RUNNER_TEMP"' EXIT
+  export RUNNER_TEMP
+fi
+
+"#,
+        );
+    }
     let mut seen = std::collections::BTreeSet::new();
     for (label, name, command) in &steps {
         if !seen.insert(command.as_str()) {
