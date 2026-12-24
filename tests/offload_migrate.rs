@@ -1068,7 +1068,7 @@ fn offload_migrate_requires_explicit_local_shell_when_envrc_exists() {
     commit_all(root, "select the local Harbor shell");
     let plan = plan_offload_migration(root, false).unwrap();
     apply_offload_migration(&plan).unwrap();
-    assert!(fs::read_to_string(&config).unwrap().trim().is_empty());
+    assert_eq!(fs::read_to_string(&config).unwrap().trim(), "");
 }
 
 #[test]
