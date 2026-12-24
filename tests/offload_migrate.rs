@@ -1031,6 +1031,47 @@ fn offload_migrate_accepts_canonicalized_harbor_projection_via_symlinked_repo_pa
 }
 
 #[test]
+fn offload_migrate_requires_explicit_local_shell_when_envrc_exists() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_git_repo(root);
+    fs::write(
+        root.join("flake.nix"),
+        r#"{
+  inputs.harbor-rs.url = "github:caniko/harbor-rs";
+  outputs = { harbor-rs, ... }: {
+    devShells.x86_64-linux.default = harbor-rs.lib.mkDevShell {};
+  };
+}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    let config = root.join(".cargo/config.toml");
+    let settings = "[profile.dev]\ndebug = 'line-tables-only'\n\n[target.x86_64-unknown-linux-gnu]\nlinker = 'gcc'\n";
+    fs::write(&config, settings).unwrap();
+    for envrc in [
+        "use nix\n",
+        "use_flake_isolated .#ci\n",
+        "# use flake .\n",
+        "use flake .\nuse nix\n",
+        "use flake .#$SHELL_NAME\n",
+    ] {
+        fs::write(root.join(".envrc"), envrc).unwrap();
+        commit_all(root, "select an unverified environment");
+        let plan = plan_offload_migration(root, false).unwrap();
+        assert!(plan.has_manual_review(), "{envrc}");
+        apply_offload_migration(&plan).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), settings, "{envrc}");
+    }
+
+    fs::write(root.join(".envrc"), "strict_env\nuse flake .\n").unwrap();
+    commit_all(root, "select the local Harbor shell");
+    let plan = plan_offload_migration(root, false).unwrap();
+    apply_offload_migration(&plan).unwrap();
+    assert!(fs::read_to_string(&config).unwrap().trim().is_empty());
+}
+
+#[test]
 fn offload_migrate_preserves_envrc_literals_and_requires_active_harbor_shell_for_cargo_dedup() {
     // 1. Heredoc bodies, multiline quoted values, and single-line string arguments containing
     //    directive-like text must NEVER be rewritten as executable statements.

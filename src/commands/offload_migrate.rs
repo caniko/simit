@@ -361,7 +361,7 @@ pub fn plan_offload_migration(
     };
     // (a) & (b): .envrc hygiene
     let envrc_rel = PathBuf::from(".envrc");
-    let envrc_content = match inspect_repo_contained_file(&repo_root, &envrc_rel)? {
+    let selected_shell = match inspect_repo_contained_file(&repo_root, &envrc_rel)? {
         RepoTargetFile::Regular(path) => {
             let content =
                 fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -371,8 +371,7 @@ pub fn plan_offload_migration(
                 allow_host_policy_retirement,
                 &mut edits,
                 &mut findings,
-            )?;
-            Some(content)
+            )?
         }
         RepoTargetFile::SymlinkRefused => {
             findings.push(MigrationFinding {
@@ -385,12 +384,13 @@ pub fn plan_offload_migration(
             });
             None
         }
-        RepoTargetFile::Missing => None,
+        // Only a missing .envrc leaves the local default shell implicit.
+        RepoTargetFile::Missing => Some("default".to_owned()),
     };
 
     let mut cargo_policy = detect_cargo_replacement_policy(
         flake_content.as_deref(),
-        envrc_content.as_deref(),
+        selected_shell.as_deref(),
         allow_host_policy_retirement,
     );
     // Cargo prefers the extensionless file. Never rewrite a shadowed config.
@@ -1062,6 +1062,7 @@ fn strip_bash_comments_preserving_lines(content: &str, root: tree_sitter::Node<'
 enum EnvrcTopLevelStmt {
     WatchFile,
     UseFlake,
+    OtherUse,
     HarborLsp,
     PathAdd,
     Assignment,
@@ -1139,35 +1140,26 @@ fn classify_bash_command(content: &str, node: tree_sitter::Node<'_>) -> Option<E
                     break;
                 }
             }
-            Some(EnvrcTopLevelStmt::OtherCommand)
+            Some(EnvrcTopLevelStmt::OtherUse)
         }
+        name if name.starts_with("use_") => Some(EnvrcTopLevelStmt::OtherUse),
         _ => Some(EnvrcTopLevelStmt::OtherCommand),
     }
 }
 
-/// Determine which local flake devShell `.envrc` selects (defaults to `"default"`).
-fn selected_shell_from_envrc(envrc_content: Option<&str>) -> Option<String> {
-    let Some(content) = envrc_content else {
-        return Some("default".to_owned());
-    };
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .ok()?;
-    let tree = parser.parse(content, None)?;
-    let root = tree.root_node();
-    if root.has_error() {
-        return None;
-    }
-    let code_only = strip_bash_comments_preserving_lines(content, root);
-    let rows = classify_envrc_top_level_rows(content, root, code_only.lines().count());
+/// An existing .envrc must select one unambiguous local flake shell.
+fn selected_shell_from_envrc(
+    content: &str,
+    code_lines: &[&str],
+    rows: &[Option<(EnvrcTopLevelStmt, tree_sitter::Node<'_>)>],
+) -> Option<String> {
     let mut selected = None;
-    for (line, entry) in code_only.lines().zip(rows) {
-        let Some((EnvrcTopLevelStmt::UseFlake, node)) = entry else {
-            if entry.is_none() && line.contains("use flake") {
-                return None;
-            }
-            continue;
+    for (line, &entry) in code_lines.iter().zip(rows) {
+        let node = match entry {
+            Some((EnvrcTopLevelStmt::UseFlake, node)) => node,
+            Some((EnvrcTopLevelStmt::OtherUse, _)) => return None,
+            None if !line.trim().is_empty() => return None,
+            _ => continue,
         };
         let target = use_flake_target(content, node)?;
         let (base, fragment) = target.split_once('#').unwrap_or((&target, "default"));
@@ -1176,7 +1168,7 @@ fn selected_shell_from_envrc(envrc_content: Option<&str>) -> Option<String> {
         }
         selected = Some(fragment.to_owned());
     }
-    Some(selected.unwrap_or_else(|| "default".to_owned()))
+    selected
 }
 
 fn plan_envrc_migration(
@@ -1185,7 +1177,7 @@ fn plan_envrc_migration(
     allow_host_policy_retirement: bool,
     edits: &mut Vec<FileMigrationPlan>,
     findings: &mut Vec<MigrationFinding>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -1203,7 +1195,7 @@ fn plan_envrc_migration(
             line: Some(1),
             message: ".envrc contains shell syntax errors; refusing automatic rewrite".to_owned(),
         });
-        return Ok(());
+        return Ok(None);
     }
 
     let code_only = strip_bash_comments_preserving_lines(content, root);
@@ -1251,7 +1243,7 @@ fn plan_envrc_migration(
         });
     }
     if has_ambiguous_cf || !complex_reasons.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let raw_lines: Vec<&str> = content.lines().collect();
@@ -1523,7 +1515,7 @@ fn plan_envrc_migration(
             });
         }
     }
-    Ok(())
+    Ok(selected_shell_from_envrc(content, &code_lines, &row_nodes))
 }
 
 // ---------------------------------------------------------------------------
@@ -1985,7 +1977,7 @@ fn flake_has_attr_value(syntax: &rnix::SyntaxNode, attr_name: &str, expected_val
 
 fn detect_cargo_replacement_policy(
     flake_content: Option<&str>,
-    envrc_content: Option<&str>,
+    selected_shell: Option<&str>,
     allow_host_policy_retirement: bool,
 ) -> CargoReplacementPolicy {
     let mut policy = CargoReplacementPolicy {
@@ -1993,17 +1985,14 @@ fn detect_cargo_replacement_policy(
         harbor_native_linker_targets: BTreeSet::new(),
         host_jobs_policy: allow_host_policy_retirement,
     };
-    let Some(content) = flake_content else {
+    let (Some(content), Some(selected_shell)) = (flake_content, selected_shell) else {
         return policy;
     };
     let parsed = rnix::Root::parse(content);
     if !parsed.errors().is_empty() {
         return policy;
     }
-    let Some(selected_shell) = selected_shell_from_envrc(envrc_content) else {
-        return policy;
-    };
-    if !flake_supplies_harbor_cargo_config(&parsed.tree(), &selected_shell) {
+    if !flake_supplies_harbor_cargo_config(&parsed.tree(), selected_shell) {
         return policy;
     }
     let syntax = parsed.syntax();
